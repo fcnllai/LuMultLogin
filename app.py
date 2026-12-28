@@ -379,21 +379,30 @@ def js_fill_input(sb, selector: str, text: str):
     }})()
     """)
 
+# 🆕 修改：Turnstile 点击改为 UC 隐身流程 —— 点击瞬间断开 chromedriver，
+#          避免 CF 在「CDP 已连接」状态评估请求（正是 600010/300030 失败的直接诱因）
 def _activate_window():
+    # 取最大的可见 chrome 窗口（页面窗口，非弹窗/提示框）
+    best, best_area = None, -1
     for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
         try:
-            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls], capture_output=True, text=True, timeout=3)
-            wids = [w for w in r.stdout.strip().split("\n") if w.strip()]
-            if wids:
-                subprocess.run(["xdotool", "windowactivate", "--sync", wids[0]], timeout=3, stderr=subprocess.DEVNULL)
-                time.sleep(0.2)
-                return
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
+                               capture_output=True, text=True, timeout=3)
+            for w in [x for x in r.stdout.strip().split("\n") if x.strip()]:
+                g = subprocess.run(["xdotool", "getwindowgeometry", "--shell", w],
+                                   capture_output=True, text=True, timeout=3)
+                ww = hh = 0
+                for line in g.stdout.splitlines():
+                    if line.startswith("WIDTH="):  ww = int(line.split("=")[1] or 0)
+                    if line.startswith("HEIGHT="): hh = int(line.split("=")[1] or 0)
+                if ww * hh > best_area:
+                    best, best_area = w, ww * hh
         except Exception:
             pass
-    try:
-        subprocess.run(["xdotool", "getactivewindow", "windowactivate"], timeout=3, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
+    if best:
+        subprocess.run(["xdotool", "windowactivate", "--sync", best],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        time.sleep(0.2)
 
 def _xdotool_click(x: int, y: int):
     _activate_window()
@@ -404,57 +413,116 @@ def _xdotool_click(x: int, y: int):
     except Exception:
         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
 
-def _click_turnstile(sb):
+def _turnstile_token(sb) -> str:
+    """读取当前 Turnstile token（先看官方 getResponse，再看兼容层隐藏域）"""
+    try:
+        api = sb.execute_script(
+            "return (window.turnstile && window.turnstile.getResponse) "
+            "? String(window.turnstile.getResponse() || '') : ''"
+        ) or ""
+    except Exception:
+        api = ""
+    if len(api) > 20:
+        return api
+    try:
+        val = sb.execute_script(
+            "var i = document.querySelector('input[name=\"cf-turnstile-response\"]');"
+            "return i ? (i.value || '') : ''"
+        ) or ""
+    except Exception:
+        val = ""
+    return val if len(val) > 20 else ""
+
+def _disconnect_cdp(sb):
+    """断开 chromedriver（UC 隐身态）"""
+    try:
+        drv = sb.driver
+        if hasattr(drv, "disconnect"):
+            drv.disconnect()
+    except Exception as e:
+        print(f"⚠️ disconnect 失败: {e}")
+
+def _reconnect_cdp(sb, timeout=2.0):
+    """重连 chromedriver（恢复 selenium 控制）"""
+    try:
+        drv = sb.driver
+        if hasattr(drv, "reconnect"):
+            drv.reconnect(timeout)
+    except Exception as e:
+        print(f"⚠️ reconnect 失败: {e}")
+
+def _click_turnstile(sb) -> bool:
     try:
         coords = sb.execute_script(_COORDS_JS)
     except Exception as e:
         print(f"⚠️ 获取 Turnstile 坐标失败: {e}")
-        return
+        return False
     if not coords:
         print("⚠️ 无法定位 Turnstile 坐标")
-        return
+        return False
     try:
         wi = sb.execute_script(_WININFO_JS)
     except Exception:
         wi = {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
 
     bar = wi["oh"] - wi["ih"]
-    ax  = coords["cx"] + wi["sx"]
-    ay  = coords["cy"] + wi["sy"] + bar
+    ax  = max(1, coords["cx"] + wi["sx"])
+    ay  = max(1, coords["cy"] + wi["sy"] + bar)
     print(f"🖱️ 尝试点击 Turnstile ({ax}, {ay})")
-    _xdotool_click(ax, ay)
+
+    # ★ 关键：先断开 CDP，再真实点击，CF 评估时看不到自动化连接
+    _disconnect_cdp(sb)
+    try:
+        _xdotool_click(ax, ay)
+        time.sleep(3.0)     # 给 CF 评估留足时间（期间 CDP 保持断开）
+    finally:
+        _reconnect_cdp(sb, timeout=2.0)
+    return True
 
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
 
-    if sb.execute_script(_SOLVED_JS):
+    if sb.execute_script(_SOLVED_JS) or _turnstile_token(sb):
         print("✅ 已静默通过")
         return True
 
-    for _ in range(3):
+    for _ in range(2):
         try: sb.execute_script(_EXPAND_JS)
         except Exception: pass
         time.sleep(0.5)
 
-    for attempt in range(6):
-        if sb.execute_script(_SOLVED_JS):
+    # 部分情况：展开组件后 CF 会静默自行通过，先给 3~5 秒
+    for _ in range(5):
+        time.sleep(1)
+        if sb.execute_script(_SOLVED_JS) or _turnstile_token(sb):
+            print("✅ 展开后静默通过")
+            return True
+
+    # 需要人工点选：最多 4 次（每次点击间隔拉长、不连点，避免触发 110620，
+    # 且每次点击都经过 disconnect 隐身流程）
+    for attempt in range(4):
+        if sb.execute_script(_SOLVED_JS) or _turnstile_token(sb):
             print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
             return True
         try: sb.execute_script(_EXPAND_JS)
         except Exception: pass
         time.sleep(0.3)
 
-        _click_turnstile(sb)
+        clicked = _click_turnstile(sb)
+        if not clicked:
+            time.sleep(2)
+            continue
 
-        for _ in range(8):
+        for _ in range(6):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
+            if sb.execute_script(_SOLVED_JS) or _turnstile_token(sb):
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
-        print(f"  ⚠️ 第 {attempt + 1} 次未通过，重试...")
+        print(f"  ⚠️ 第 {attempt + 1} 次未通过，等待后重试...")
+        time.sleep(3)
 
-    print("  ❌ Turnstile 6 次均失败")
+    print("  ❌ Turnstile 4 次均失败")
     return False
 
 def login(sb, email: str, password: str, shot: str) -> bool:

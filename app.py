@@ -451,14 +451,87 @@ def _reconnect_cdp(sb, timeout=2.0):
     except Exception as e:
         print(f"⚠️ reconnect 失败: {e}")
 
-def _click_turnstile(sb) -> bool:
+def _ensure_login_tab(sb) -> bool:
+    """reconnect 后窗口/标签可能漂移：切回含 email 输入框的登录页标签。
+    返回当前是否处于「登录页且 Turnstile 组件在」的状态。"""
+    def _state():
+        try:
+            return sb.execute_script(
+                "return (function(){var e=document.querySelector('input[name=\"email\"]');"
+                "var t=document.querySelector('input[name=\"cf-turnstile-response\"]');"
+                "return {hasEmail: !!e, hasTs: !!t, url: location.href.slice(0,120)};})()"
+            ) or {}
+        except Exception:
+            return {}
+
+    st = _state()
+    if st.get("hasEmail") and st.get("hasTs"):
+        return True
+
     try:
-        coords = sb.execute_script(_COORDS_JS)
+        handles = sb.driver.window_handles
+    except Exception:
+        handles = []
+    for h in handles:
+        try:
+            sb.driver.switch_to.window(h)
+            if _state().get("hasTs"):
+                return True
+        except Exception:
+            continue
+
+    # 都不行：看看是不是被踢到 403 / 其他页 —— 记下当前 URL 便于排查
+    try:
+        print(f"  ℹ️ 当前页面: {sb.get_current_url()[:120]}")
+    except Exception:
+        pass
+    return False
+
+def _turnstile_rect_js() -> str:
+    """兼容层结构下定位 Turnstile 组件容器（闭封 shadow 里的 iframe 查不到，
+    只能量外层 .g-recaptcha / 隐藏域祖先的 rect）"""
+    return """
+    (function(){
+        var cands = [];
+        var g = document.querySelector('.g-recaptcha');
+        if (g) cands.push(g);
+        var c = document.querySelector('.cf-turnstile, [class*="turnstile"], [id*="turnstile"]');
+        if (c) cands.push(c);
+        var inp = document.querySelector('input[name="cf-turnstile-response"]');
+        if (inp) {
+            var p = inp ;
+            for (var j = 0; j < 6 && p; j++) { cands.push(p); p = p.parentElement; }
+        }
+        for (var i = 0; i < cands.length; i++) {
+            var r = cands[i].getBoundingClientRect();
+            if (r.width > 50 && r.height > 20) {
+                return {x: r.x, y: r.y, w: r.width, h: r.height};
+            }
+        }
+        return null;
+    })()
+
+    """
+
+def _click_turnstile(sb, email="", password="") -> bool:
+    try:
+        # 注意：execute_script 必须以 return 结尾才会带回返回值
+        rect = sb.execute_script("return " + _turnstile_rect_js().strip())
     except Exception as e:
         print(f"⚠️ 获取 Turnstile 坐标失败: {e}")
         return False
-    if not coords:
-        print("⚠️ 无法定位 Turnstile 坐标")
+    if not rect:
+        print("⚠️ 无法定位 Turnstile 坐标（组件不在当前页？）")
+        try:
+            st = sb.execute_script(
+                "return (function(){var e=document.querySelector('input[name=\"email\"]');"
+                "var t=document.querySelector('input[name=\"cf-turnstile-response\"]');"
+                "var g=document.querySelector('.g-recaptcha');"
+                "return JSON.stringify({url: location.href.slice(0,100), email: !!e, ts: !!t, g: !!g});})()"
+            )
+            print(f"   诊断: {st}")
+        except Exception:
+            pass
         return False
     try:
         wi = sb.execute_script(_WININFO_JS)
@@ -466,9 +539,12 @@ def _click_turnstile(sb) -> bool:
         wi = {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
 
     bar = wi["oh"] - wi["ih"]
-    ax  = max(1, coords["cx"] + wi["sx"])
-    ay  = max(1, coords["cy"] + wi["sy"] + bar)
-    print(f"🖱️ 尝试点击 Turnstile ({ax}, {ay})")
+    # checkbox 在 Turnstile 组件左侧约 30px、垂直居中（组件 300x65 或 374x71 都一样）
+    cx = rect["x"] + 30
+    cy = rect["y"] + rect["h"] / 2
+    ax  = max(1, int(cx + wi["sx"]))
+    ay  = max(1, int(cy + wi["sy"] + bar))
+    print(f"🖱️ 尝试点击 Turnstile ({ax}, {ay})  [rect={rect['x']:.0f},{rect['y']:.0f},{rect['w']:.0f}x{rect['h']:.0f}]")
 
     # ★ 关键：先断开 CDP，再真实点击，CF 评估时看不到自动化连接
     _disconnect_cdp(sb)
@@ -477,9 +553,24 @@ def _click_turnstile(sb) -> bool:
         time.sleep(3.0)     # 给 CF 评估留足时间（期间 CDP 保持断开）
     finally:
         _reconnect_cdp(sb, timeout=2.0)
+
+    # reconnect 后窗口/标签可能漂移，切回登录页
+    if not _ensure_login_tab(sb):
+        print("⚠️ reconnect 后未回到登录页，尝试重新打开...")
+        try:
+            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
+            time.sleep(3)
+            try:
+                js_fill_input(sb, 'input[name="email"]', email or "")
+                js_fill_input(sb, 'input[name="password"]', password or "")
+            except Exception:
+                pass
+        except Exception as e:
+            print(f"⚠️ 重新打开登录页失败: {e}")
+            return False
     return True
 
-def handle_turnstile(sb) -> bool:
+def handle_turnstile(sb, email="", password="") -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
 
@@ -505,11 +596,13 @@ def handle_turnstile(sb) -> bool:
         if sb.execute_script(_SOLVED_JS) or _turnstile_token(sb):
             print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
             return True
+        if not _ensure_login_tab(sb):
+            break
         try: sb.execute_script(_EXPAND_JS)
         except Exception: pass
         time.sleep(0.3)
 
-        clicked = _click_turnstile(sb)
+        clicked = _click_turnstile(sb, email, password)
         if not clicked:
             time.sleep(2)
             continue
@@ -575,7 +668,7 @@ def login(sb, email: str, password: str, shot: str) -> bool:
     time.sleep(1)
 
     if sb.execute_script(_EXISTS_JS):
-        if not handle_turnstile(sb):
+        if not handle_turnstile(sb, email, password):
             print("❌ 登录界面的 Turnstile 验证失败")
             sb.save_screenshot(f"login_turnstile_fail_{shot}.png")
             return False

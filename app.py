@@ -381,6 +381,33 @@ def js_fill_input(sb, selector: str, text: str):
 
 # 🆕 修改：Turnstile 点击改为 UC 隐身流程 —— 点击瞬间断开 chromedriver，
 #          避免 CF 在「CDP 已连接」状态评估请求（正是 600010/300030 失败的直接诱因）
+
+_JS_MODE = {"probed": False, "expr": False}
+
+def js_eval(sb, body_or_expr: str):
+    """在 SeleniumBase 里执行 JS 并取回值。
+    - UC 连接态 → driver.execute_script（WebDriver 语义：脚本体必须自带 return）
+    - CDP/disconnected 态 → Runtime.evaluate（表达式语义：返回最后一个表达式的值，出现 return 反而 SyntaxError）
+    这里用「探查结果」自动选对形态：脚本统一写成自执行表达式 `(function(){...})()`
+    （返回值来自表达式本身），由本函数决定是否补 `return ` 前缀。"""
+    text = body_or_expr.strip()
+    if not _JS_MODE["probed"]:
+        try:
+            probe = sb.execute_script("1+1")
+            _JS_MODE["expr"] = (probe == 2)      # CDP evaluate → 2；WebDriver → None
+        except Exception:
+            _JS_MODE["expr"] = True
+        _JS_MODE["probed"] = True
+
+    if _JS_MODE["expr"]:
+        # 表达式语义：不能出现顶层 return
+        return sb.execute_script(text)
+    else:
+        # WebDriver 语义：顶层必须 return
+        if text.lstrip().startswith("return"):
+            return sb.execute_script(text)
+        return sb.execute_script("return " + text)
+
 def _activate_window():
     # 取最大的可见 chrome 窗口（页面窗口，非弹窗/提示框）
     best, best_area = None, -1
@@ -416,19 +443,15 @@ def _xdotool_click(x: int, y: int):
 def _turnstile_token(sb) -> str:
     """读取当前 Turnstile token（先看官方 getResponse，再看兼容层隐藏域）"""
     try:
-        api = sb.execute_script(
-            "return (window.turnstile && window.turnstile.getResponse) "
-            "? String(window.turnstile.getResponse() || '') : ''"
-        ) or ""
+        api = js_eval(sb, "(function(){return (window.turnstile && window.turnstile.getResponse) "
+                          "? String(window.turnstile.getResponse() || '') : '';})()") or ""
     except Exception:
         api = ""
     if len(api) > 20:
         return api
     try:
-        val = sb.execute_script(
-            "var i = document.querySelector('input[name=\"cf-turnstile-response\"]');"
-            "return i ? (i.value || '') : ''"
-        ) or ""
+        val = js_eval(sb, "(function(){var i = document.querySelector('input[name=\"cf-turnstile-response\"]');"
+                          "return i ? (i.value || '') : '';})()") or ""
     except Exception:
         val = ""
     return val if len(val) > 20 else ""
@@ -456,11 +479,10 @@ def _ensure_login_tab(sb) -> bool:
     返回当前是否处于「登录页且 Turnstile 组件在」的状态。"""
     def _state():
         try:
-            return sb.execute_script(
-                "return (function(){var e=document.querySelector('input[name=\"email\"]');"
+            return js_eval(sb,
+                "(function(){var e=document.querySelector('input[name=\"email\"]');"
                 "var t=document.querySelector('input[name=\"cf-turnstile-response\"]');"
-                "return {hasEmail: !!e, hasTs: !!t, url: location.href.slice(0,120)};})()"
-            ) or {}
+                "return {hasEmail: !!e, hasTs: !!t, url: location.href.slice(0,120)};})()") or {}
         except Exception:
             return {}
 
@@ -489,7 +511,8 @@ def _ensure_login_tab(sb) -> bool:
 
 def _turnstile_rect_js() -> str:
     """兼容层结构下定位 Turnstile 组件容器（闭封 shadow 里的 iframe 查不到，
-    只能量外层 .g-recaptcha / 隐藏域祖先的 rect）"""
+    只能量外层 .g-recaptcha / 隐藏域祖先的 rect）。
+    注意：整个字符串是 execute_script 的脚本「体」，这里必须自带 return 语句。"""
     return """
     (function(){
         var cands = [];
@@ -510,31 +533,28 @@ def _turnstile_rect_js() -> str:
         }
         return null;
     })()
-
     """
 
 def _click_turnstile(sb, email="", password="") -> bool:
     try:
-        # 注意：execute_script 必须以 return 结尾才会带回返回值
-        rect = sb.execute_script("return " + _turnstile_rect_js().strip())
+        rect = js_eval(sb, _turnstile_rect_js())
     except Exception as e:
         print(f"⚠️ 获取 Turnstile 坐标失败: {e}")
         return False
     if not rect:
         print("⚠️ 无法定位 Turnstile 坐标（组件不在当前页？）")
         try:
-            st = sb.execute_script(
-                "return (function(){var e=document.querySelector('input[name=\"email\"]');"
+            st = js_eval(sb,
+                "(function(){var e=document.querySelector('input[name=\"email\"]');"
                 "var t=document.querySelector('input[name=\"cf-turnstile-response\"]');"
                 "var g=document.querySelector('.g-recaptcha');"
-                "return JSON.stringify({url: location.href.slice(0,100), email: !!e, ts: !!t, g: !!g});})()"
-            )
+                "return JSON.stringify({url: location.href.slice(0,100), email: !!e, ts: !!t, g: !!g});})()")
             print(f"   诊断: {st}")
         except Exception:
             pass
         return False
     try:
-        wi = sb.execute_script(_WININFO_JS)
+        wi = js_eval(sb, _WININFO_JS)
     except Exception:
         wi = {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
 
@@ -574,31 +594,31 @@ def handle_turnstile(sb, email="", password="") -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     time.sleep(2)
 
-    if sb.execute_script(_SOLVED_JS) or _turnstile_token(sb):
+    if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
         print("✅ 已静默通过")
         return True
 
     for _ in range(2):
-        try: sb.execute_script(_EXPAND_JS)
+        try: js_eval(sb, _EXPAND_JS)
         except Exception: pass
         time.sleep(0.5)
 
     # 部分情况：展开组件后 CF 会静默自行通过，先给 3~5 秒
     for _ in range(5):
         time.sleep(1)
-        if sb.execute_script(_SOLVED_JS) or _turnstile_token(sb):
+        if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
             print("✅ 展开后静默通过")
             return True
 
     # 需要人工点选：最多 4 次（每次点击间隔拉长、不连点，避免触发 110620，
     # 且每次点击都经过 disconnect 隐身流程）
     for attempt in range(4):
-        if sb.execute_script(_SOLVED_JS) or _turnstile_token(sb):
+        if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
             print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
             return True
         if not _ensure_login_tab(sb):
             break
-        try: sb.execute_script(_EXPAND_JS)
+        try: js_eval(sb, _EXPAND_JS)
         except Exception: pass
         time.sleep(0.3)
 
@@ -609,7 +629,7 @@ def handle_turnstile(sb, email="", password="") -> bool:
 
         for _ in range(6):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS) or _turnstile_token(sb):
+            if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
         print(f"  ⚠️ 第 {attempt + 1} 次未通过，等待后重试...")
@@ -667,7 +687,7 @@ def login(sb, email: str, password: str, shot: str) -> bool:
     js_fill_input(sb, 'input[name="password"]', password)
     time.sleep(1)
 
-    if sb.execute_script(_EXISTS_JS):
+    if js_eval(sb, _EXISTS_JS):
         if not handle_turnstile(sb, email, password):
             print("❌ 登录界面的 Turnstile 验证失败")
             sb.save_screenshot(f"login_turnstile_fail_{shot}.png")

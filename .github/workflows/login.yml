@@ -26,7 +26,7 @@ jobs:
       - name: 🛠️ 安装系统依赖和Python依赖
         run: |
           sudo apt-get update
-          sudo apt-get install xvfb x11-utils xdotool scrot fonts-noto-cjk -y
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk             fonts-noto-color-emoji fonts-dejavu-core fonts-liberation2 fonts-roboto             fonts-open-sans fonts-lato fonts-freefont-ttf fonts-ubuntu             libvulkan1 libnss3 libatk-bridge2.0-0 libcups2 libxcomposite1 libxrandr2             libgbm1 libpango-1.0-0 libcairo2 libxkbcommon0 python3-tk
           pip install seleniumbase aiohttp requests
           seleniumbase install chromedriver
 

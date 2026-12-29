@@ -474,21 +474,35 @@ def _reconnect_cdp(sb, timeout=2.0):
     except Exception as e:
         print(f"⚠️ reconnect 失败: {e}")
 
-def _ensure_login_tab(sb) -> bool:
-    """reconnect 后窗口/标签可能漂移：切回含 email 输入框的登录页标签。
-    返回当前是否处于「登录页且 Turnstile 组件在」的状态。"""
-    def _state():
-        try:
-            return js_eval(sb,
-                "(function(){var e=document.querySelector('input[name=\"email\"]');"
-                "var t=document.querySelector('input[name=\"cf-turnstile-response\"]');"
-                "return {hasEmail: !!e, hasTs: !!t, url: location.href.slice(0,120)};})()") or {}
-        except Exception:
-            return {}
+def _page_state(sb):
+    """返回 {hasEmail, hasTs, url, bodyHint}；读不到返回 {}。"""
+    try:
+        st = js_eval(sb,
+            "(function(){var e=document.querySelector('input[name=\"email\"]');"
+            "var t=document.querySelector('input[name=\"cf-turnstile-response\"]');"
+            "var b=(document.body&&document.body.innerText||'').slice(0,60);"
+            "return {hasEmail: !!e, hasTs: !!t, url: location.href.slice(0,120), hint: b};})()")
+        return st if isinstance(st, dict) else {}
+    except Exception:
+        return {}
 
-    st = _state()
-    if st.get("hasEmail") and st.get("hasTs"):
-        return True
+def _ensure_login_tab(sb, need_ts=True, wait_sec=0) -> bool:
+    """reconnect 后窗口/标签可能漂移：切回登录页标签。
+    need_ts=True 时要求 Turnstile 隐藏域已出现（脚本异步初始化，可能需等）。
+    wait_sec>0 时在判定失败前轮询等待（给异步加载留时间）。"""
+    def ok(st):
+        if not st.get("hasEmail"):
+            return False
+        return (not need_ts) or bool(st.get("hasTs"))
+
+    deadline = time.time() + wait_sec
+    while True:
+        st = _page_state(sb)
+        if ok(st):
+            return True
+        if time.time() >= deadline:
+            break
+        time.sleep(0.5)
 
     try:
         handles = sb.driver.window_handles
@@ -497,22 +511,18 @@ def _ensure_login_tab(sb) -> bool:
     for h in handles:
         try:
             sb.driver.switch_to.window(h)
-            if _state().get("hasTs"):
+            if ok(_page_state(sb)):
                 return True
         except Exception:
             continue
 
-    # 都不行：看看是不是被踢到 403 / 其他页 —— 记下当前 URL 便于排查
-    try:
-        print(f"  ℹ️ 当前页面: {sb.get_current_url()[:120]}")
-    except Exception:
-        pass
+    st = _page_state(sb)
+    print(f"  ℹ️ 当前页面: {st.get('url', '?')} | hasEmail={st.get('hasEmail')} hasTs={st.get('hasTs')} body={st.get('hint','')[:40]!r}")
     return False
 
 def _turnstile_rect_js() -> str:
-    """兼容层结构下定位 Turnstile 组件容器（闭封 shadow 里的 iframe 查不到，
-    只能量外层 .g-recaptcha / 隐藏域祖先的 rect）。
-    注意：整个字符串是 execute_script 的脚本「体」，这里必须自带 return 语句。"""
+    """定位 Turnstile 组件容器（闭封 shadow 里的 iframe 查不到，只能量外层 .g-recaptcha /
+    隐藏域祖先的 rect）。返回视口坐标 {x,y,w,h}；并给出 elementFromPoint 命中信息用于安全检查。"""
     return """
     (function(){
         var cands = [];
@@ -522,13 +532,18 @@ def _turnstile_rect_js() -> str:
         if (c) cands.push(c);
         var inp = document.querySelector('input[name="cf-turnstile-response"]');
         if (inp) {
-            var p = inp ;
+            var p = inp;
             for (var j = 0; j < 6 && p; j++) { cands.push(p); p = p.parentElement; }
         }
         for (var i = 0; i < cands.length; i++) {
             var r = cands[i].getBoundingClientRect();
             if (r.width > 50 && r.height > 20) {
-                return {x: r.x, y: r.y, w: r.width, h: r.height};
+                var cx = r.x + 30, cy = r.y + r.height / 2;
+                var hit = document.elementFromPoint(cx, cy);
+                var inG = !!(g && hit && (hit === g || g.contains(hit))) || !!(g && hit && hit.contains && hit.contains(g));
+                return {x: r.x, y: r.y, w: r.width, h: r.height,
+                        hit: hit ? (hit.tagName + '.' + String(hit.className).slice(0, 24)) : null,
+                        hitInWidget: inG};
             }
         }
         return null;
@@ -543,28 +558,39 @@ def _click_turnstile(sb, email="", password="") -> bool:
         return False
     if not rect:
         print("⚠️ 无法定位 Turnstile 坐标（组件不在当前页？）")
-        try:
-            st = js_eval(sb,
-                "(function(){var e=document.querySelector('input[name=\"email\"]');"
-                "var t=document.querySelector('input[name=\"cf-turnstile-response\"]');"
-                "var g=document.querySelector('.g-recaptcha');"
-                "return JSON.stringify({url: location.href.slice(0,100), email: !!e, ts: !!t, g: !!g});})()")
-            print(f"   诊断: {st}")
-        except Exception:
-            pass
+        print(f"   诊断: {_page_state(sb)}")
         return False
-    try:
-        wi = js_eval(sb, _WININFO_JS)
-    except Exception:
-        wi = {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
 
-    bar = wi["oh"] - wi["ih"]
-    # checkbox 在 Turnstile 组件左侧约 30px、垂直居中（组件 300x65 或 374x71 都一样）
+    # 视口坐标 → 屏幕坐标：用 WebDriver 的窗口矩形（可信）而不是 JS screenX/screenY
+    # （xvfb 无窗口管理器时两者可能不一致，这是上一轮点到提交按钮的元凶）
+    try:
+        win = sb.driver.get_window_rect()
+    except Exception:
+        try:
+            win = sb.get_window_rect()
+        except Exception:
+            win = {"x": 0, "y": 0, "width": 1280, "height": 840}
+    try:
+        inner_h = js_eval(sb, "(function(){return window.innerHeight || 0;})()") or 0
+    except Exception:
+        inner_h = 0
+
     cx = rect["x"] + 30
     cy = rect["y"] + rect["h"] / 2
-    ax  = max(1, int(cx + wi["sx"]))
-    ay  = max(1, int(cy + wi["sy"] + bar))
-    print(f"🖱️ 尝试点击 Turnstile ({ax}, {ay})  [rect={rect['x']:.0f},{rect['y']:.0f},{rect['w']:.0f}x{rect['h']:.0f}]")
+    if inner_h:
+        ax = int(win["x"] + cx)
+        ay = int(win["y"] + win["height"] - inner_h + cy)
+    else:
+        ax = int(win["x"] + cx)
+        ay = int(win["y"] + cy)
+
+    print(f"🖱️ 尝试点击 Turnstile ({ax}, {ay})  [rect={rect['x']:.0f},{rect['y']:.0f},{rect['w']:.0f}x{rect['h']:.0f} "
+          f"hit={rect.get('hit')} inWidget={rect.get('hitInWidget')} win={win.get('x')},{win.get('y')},{win.get('width')}x{win.get('height')} inner={inner_h:.0f}]")
+
+    # 安全检查：落点必须仍在组件容器内；否则宁可不点，避免点到提交按钮把表单发出去
+    if rect.get("hitInWidget") is False:
+        print("⚠️ 落点不在 Turnstile 容器内（命中了别的元素），放弃本次点击")
+        return False
 
     # ★ 关键：先断开 CDP，再真实点击，CF 评估时看不到自动化连接
     _disconnect_cdp(sb)
@@ -574,21 +600,33 @@ def _click_turnstile(sb, email="", password="") -> bool:
     finally:
         _reconnect_cdp(sb, timeout=2.0)
 
-    # reconnect 后窗口/标签可能漂移，切回登录页
-    if not _ensure_login_tab(sb):
-        print("⚠️ reconnect 后未回到登录页，尝试重新打开...")
-        try:
-            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
-            time.sleep(3)
-            try:
-                js_fill_input(sb, 'input[name="email"]', email or "")
-                js_fill_input(sb, 'input[name="password"]', password or "")
-            except Exception:
-                pass
-        except Exception as e:
-            print(f"⚠️ 重新打开登录页失败: {e}")
-            return False
     return True
+
+def _recover_after_click(sb, email="", password="") -> bool:
+    """点击后如果页面被踢回登录页/清掉组件（例如误触提交得到 400 页），
+    重新打开登录页并回填账密，让下一次尝试有东西可点。"""
+    st = _page_state(sb)
+    hint = (st.get("hint") or "")
+    if "Complete the login verification" in hint:
+        print("⚠️ 页面提示『Complete the login verification and try again』—— 说明点击误提交了表单（没拿到 token）")
+    if _ensure_login_tab(sb, need_ts=False):
+        # 页面还在登录表单上，但组件可能没了：等一会儿看会不会加载出来
+        if _ensure_login_tab(sb, need_ts=True, wait_sec=6):
+            return True
+    else:
+        print(f"⚠️ 点击后页面状态异常（url={st.get('url','?')} body={hint[:50]!r}），重新打开登录页")
+    try:
+        sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
+        time.sleep(3)
+        try:
+            js_fill_input(sb, 'input[name="email"]', email or "")
+            js_fill_input(sb, 'input[name="password"]', password or "")
+        except Exception:
+            pass
+        return _ensure_login_tab(sb, need_ts=True, wait_sec=8)
+    except Exception as e:
+        print(f"⚠️ 重新打开登录页失败: {e}")
+        return False
 
 def handle_turnstile(sb, email="", password="") -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
@@ -616,8 +654,9 @@ def handle_turnstile(sb, email="", password="") -> bool:
         if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
             print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
             return True
-        if not _ensure_login_tab(sb):
-            break
+        if not _ensure_login_tab(sb, need_ts=True, wait_sec=8):
+            if not _recover_after_click(sb, email, password):
+                break
         try: js_eval(sb, _EXPAND_JS)
         except Exception: pass
         time.sleep(0.3)
@@ -632,6 +671,10 @@ def handle_turnstile(sb, email="", password="") -> bool:
             if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
+
+        # 点击后失败：可能页面被踢回/表单被误提交，尝试恢复登录页再重试
+        if not _ensure_login_tab(sb, need_ts=True, wait_sec=3):
+            _recover_after_click(sb, email, password)
         print(f"  ⚠️ 第 {attempt + 1} 次未通过，等待后重试...")
         time.sleep(3)
 

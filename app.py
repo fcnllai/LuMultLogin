@@ -382,31 +382,44 @@ def js_fill_input(sb, selector: str, text: str):
 # 🆕 修改：Turnstile 点击改为 UC 隐身流程 —— 点击瞬间断开 chromedriver，
 #          避免 CF 在「CDP 已连接」状态评估请求（正是 600010/300030 失败的直接诱因）
 
-_JS_MODE = {"probed": False, "expr": False}
+_JS_MODE = {"expr": False}   # 仅作参考；不对时会自动切换
 
 def js_eval(sb, body_or_expr: str):
-    """在 SeleniumBase 里执行 JS 并取回值。
-    - UC 连接态 → driver.execute_script（WebDriver 语义：脚本体必须自带 return）
-    - CDP/disconnected 态 → Runtime.evaluate（表达式语义：返回最后一个表达式的值，出现 return 反而 SyntaxError）
-    这里用「探查结果」自动选对形态：脚本统一写成自执行表达式 `(function(){...})()`
-    （返回值来自表达式本身），由本函数决定是否补 `return ` 前缀。"""
+    """在 SeleniumBase 里执行 JS 并取回值，兼容两套语义并自动纠错：
+      A) CDP Runtime.evaluate（表达式语义）：脚本是一个表达式，顶层不能写 return；
+      B) WebDriver execute_script（脚本体语义）：顶层必须写 return。
+    同一进程在 disconnect/reconnect 前后语义可能切换，所以不依赖一次性探测：
+    先按上次成功的形态试，拿不到值再换另一种形态。两条路都只试一次，绝不重复执行。"""
     text = body_or_expr.strip()
-    if not _JS_MODE["probed"]:
-        try:
-            probe = sb.execute_script("1+1")
-            _JS_MODE["expr"] = (probe == 2)      # CDP evaluate → 2；WebDriver → None
-        except Exception:
-            _JS_MODE["expr"] = True
-        _JS_MODE["probed"] = True
-
-    if _JS_MODE["expr"]:
-        # 表达式语义：不能出现顶层 return
-        return sb.execute_script(text)
+    if text.startswith("return"):
+        forms = [(text, _JS_MODE["expr"])]
     else:
-        # WebDriver 语义：顶层必须 return
-        if text.lstrip().startswith("return"):
-            return sb.execute_script(text)
-        return sb.execute_script("return " + text)
+        expr_form = text                    # A：裸表达式
+        body_form = "return " + text        # B：补 return
+        forms = [(expr_form, True), (body_form, False)]
+        if not _JS_MODE["expr"]:
+            forms.reverse()
+
+    results = []
+    for s, is_expr in forms:
+        try:
+            r = sb.execute_script(s)
+        except Exception as e:
+            results.append(e)
+            continue
+        if r is not None:
+            _JS_MODE["expr"] = is_expr
+            return r
+        results.append(None)                # 跑通但值为空（可能是合法的 null）
+
+    # 至少一种形态跑通了但值为空 → 合法的空结果（别抛）
+    if any(x is None for x in results):
+        return None
+    # 全部是异常：抛第一个方便诊断
+    for x in results:
+        if isinstance(x, Exception):
+            raise x
+    return None
 
 def _activate_window():
     # 取最大的可见 chrome 窗口（页面窗口，非弹窗/提示框）

@@ -444,14 +444,70 @@ def _activate_window():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
         time.sleep(0.2)
 
-def _xdotool_click(x: int, y: int):
-    _activate_window()
+def _human_mouse_move(x: int, y: int):
+    """像人一样把鼠标从当前位置移到 (x, y)：分步 + 轻微抖动 + 随机停顿。"""
+    import random as _r
+    cx, cy = x, y
     try:
-        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
-        time.sleep(0.15)
-        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+        r = subprocess.run(["xdotool", "getmouselocation", "--shell"], capture_output=True, text=True, timeout=2)
+        for line in r.stdout.splitlines():
+            if line.startswith("X="): cx = int(line.split("=")[1] or x)
+            if line.startswith("Y="): cy = int(line.split("=")[1] or y)
+    except Exception:
+        pass
+
+    steps = _r.randint(10, 18)
+    # ease-out: 先快后慢
+    prev = (cx, cy)
+    for i in range(1, steps + 1):
+        t = i / steps
+        e = 1 - (1 - t) ** 2
+        nx = int(cx + (x - cx) * e + _r.uniform(-2.5, 2.5))
+        ny = int(cy + (y - cy) * e + _r.uniform(-2.5, 2.5))
+        try:
+            subprocess.run(["xdotool", "mousemove", "--sync", str(nx), str(ny)],
+                           timeout=2, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        time.sleep(_r.uniform(0.02, 0.06))
+        prev = (nx, ny)
+    # 落点微调，最后停在真实点上
+    try:
+        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=2, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+    time.sleep(_r.uniform(0.12, 0.28))
+
+def _xdotool_click(x: int, y: int):
+    """真实鼠标点击：激活窗口 → 近似人类轨迹移动 → 按下/抬起（中间有极短停顿）。"""
+    _activate_window()
+    _human_mouse_move(x, y)
+    try:
+        subprocess.run(["xdotool", "mousedown", "1"], timeout=2, stderr=subprocess.DEVNULL)
+        time.sleep(__import__("random").uniform(0.04, 0.09))
+        subprocess.run(["xdotool", "mouseup", "1"], timeout=2, stderr=subprocess.DEVNULL)
     except Exception:
         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+
+def _install_ts_watcher(sb):
+    """在页面里挂一个 postMessage 监听，把 Turnstile 的事件名/错误码记到 window.__tslog，
+    失败时能把 CF 的 fail code 打出来（600010 / 110620 / 300030 等）。"""
+    try:
+        js_eval(sb,
+            "(function(){if(window.__tslog)return 'ok';window.__tslog=[];"
+            "window.addEventListener('message',function(e){try{var d=e.data;"
+            "if(d&&d.source==='cloudflare-challenge'&&(d.event==='fail'||d.event==='complete'||d.event==='interactiveTimeout')){"
+            "window.__tslog.push(d.event+(d.code?'('+d.code+')':''));}}catch(x){}},true);"
+            "return 'ok';})()")
+    except Exception:
+        pass
+
+def _ts_log_tail(sb, n=8) -> str:
+    try:
+        log = js_eval(sb, "(function(){return (window.__tslog||[]).slice(-%d).join(' , ');})()" % n)
+        return str(log or "")
+    except Exception:
+        return ""
 
 def _turnstile_token(sb) -> str:
     """读取当前 Turnstile token（先看官方 getResponse，再看兼容层隐藏域）"""
@@ -609,7 +665,7 @@ def _click_turnstile(sb, email="", password="") -> bool:
     _disconnect_cdp(sb)
     try:
         _xdotool_click(ax, ay)
-        time.sleep(3.0)     # 给 CF 评估留足时间（期间 CDP 保持断开）
+        time.sleep(random.uniform(4.0, 5.8))   # 给 CF 评估留足时间（期间 CDP 保持断开）
     finally:
         _reconnect_cdp(sb, timeout=2.0)
 
@@ -630,10 +686,14 @@ def _recover_after_click(sb, email="", password="") -> bool:
         print(f"⚠️ 点击后页面状态异常（url={st.get('url','?')} body={hint[:50]!r}），重新打开登录页")
     try:
         sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
-        time.sleep(3)
+        try:
+            sb.wait_for_element('input[name="email"]', timeout=15)
+        except Exception:
+            time.sleep(3)
         try:
             js_fill_input(sb, 'input[name="email"]', email or "")
             js_fill_input(sb, 'input[name="password"]', password or "")
+            _install_ts_watcher(sb)
         except Exception:
             pass
         return _ensure_login_tab(sb, need_ts=True, wait_sec=8)
@@ -686,9 +746,22 @@ def handle_turnstile(sb, email="", password="") -> bool:
                 return True
 
         # 点击后失败：可能页面被踢回/表单被误提交，尝试恢复登录页再重试
-        if not _ensure_login_tab(sb, need_ts=True, wait_sec=3):
-            _recover_after_click(sb, email, password)
-        print(f"  ⚠️ 第 {attempt + 1} 次未通过，等待后重试...")
+        ts_tail = _ts_log_tail(sb)
+        print(f"  ⚠️ 第 {attempt + 1} 次未通过，等待后重试..." + (f"  [TS事件: {ts_tail}]" if ts_tail else ""))
+        # 连续失败多半是 Turnstile 实例已进入失败态：重开登录页拿一个全新挑战（并重装 watcher）
+        try:
+            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
+            try:
+                sb.wait_for_element('input[name="email"]', timeout=15)
+            except Exception:
+                time.sleep(3)
+            js_fill_input(sb, 'input[name="email"]', email or "")
+            js_fill_input(sb, 'input[name="password"]', password or "")
+            _install_ts_watcher(sb)
+        except Exception as e:
+            print(f"  ⚠️ 重开登录页失败: {e}")
+            if not _recover_after_click(sb, email, password):
+                pass
         time.sleep(3)
 
     print("  ❌ Turnstile 4 次均失败")
@@ -724,6 +797,8 @@ def login(sb, email: str, password: str, shot: str) -> bool:
             print(f"  当前标题: {page_title}")
             sb.save_screenshot(f"login_load_fail_{shot}.png")
             return False
+
+    _install_ts_watcher(sb)
 
     print("🍪 关闭可能的 Cookie 弹窗...")
     try:

@@ -2,6 +2,12 @@ name: Auto-login-Lunes
 
 on:
   workflow_dispatch:            # 手动触发
+    inputs:
+      only_account:
+        description: '只跑哪个账号（测试时选 1 或 2，别两个一起烧 IP 信誉）'
+        type: choice
+        options: ['all', '1', '2']
+        default: 'all'
   schedule:
     # ⚠️ cron 只认 UTC：北京时间 = UTC + 8
     # 当前：每月 5/15/25 日 UTC 06:04 = 北京时间 14:04，间隔均匀约 10 天
@@ -51,6 +57,7 @@ jobs:
           NODE_LINK: ${{ secrets.NODE_LINK }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          ONLY_ACCOUNT: ${{ inputs.only_account }}
         # SB(xvfb=True) 自带虚拟显示，不要再套 xvfb-run 双层显示
         run: python3 -u app.py
 

@@ -9,6 +9,7 @@ import subprocess
 import requests
 import re
 import random
+import seleniumbase
 from seleniumbase import SB
 
 # 从环境变量获取账号密码和 TG 配置
@@ -30,7 +31,8 @@ if EMAIL1 and PASSWORD1:
 
 LOGIN_URL = "https://betadash.lunes.host/login?next=/"
 
-PROXY_LOCAL  = "http://127.0.0.1:1081"   # sing-box 本地监听地址
+PROXY_LOCAL  = "http://127.0.0.1:1081"   # sing-box 本地监听地址（requests 用）
+PROXY_SB     = "127.0.0.1:1081"          # SB proxy 参数用 host:port 格式，不要带 http:// 前缀
 PROXY_PORT   = 1081
 SETUP_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "setup_proxy.sh")
 
@@ -123,19 +125,49 @@ def stop_singbox():
             return
         time.sleep(0.5)
 
-# 🆕 新增：通过本地代理发真实请求，确认节点真的可用（仅端口通不算数）
+def _mask_ip(ip: str) -> str:
+    parts = ip.split(".")
+    if len(parts) == 4:
+        return ".".join(parts[:2] + ["*", "*"])
+    return ip[:12] + "…"
+
+# 🆕 修复：旧版用 api.ip.sb 可能拿到 IPv6，和浏览器实际 IPv4 出口对不上，
+#           日志看着像代理没生效（账号1 实测 v6、浏览器 v4；账号2 两个 v4 还不一样）。
+#           改用 IPv4-only 接口采样 3 次，顺带发现节点出口轮换：
+#           Turnstile 挑战与登录提交若落在不同 IP，600010 概率大增。
+#           仓库是公开的，Actions 日志谁都能看，出口 IP 打码再打印。
 def verify_proxy() -> bool:
-    try:
-        r = requests.get("https://api.ip.sb/ip",
-                         proxies={"http": PROXY_LOCAL, "https": PROXY_LOCAL},
-                         timeout=15)
-        if r.status_code == 200:
-            print(f"✅ 代理实测可用，出口 IP: {r.text.strip()}")
-            return True
-        print(f"⚠️ 代理实测返回 HTTP {r.status_code}")
-    except Exception as e:
-        print(f"⚠️ 代理实测失败: {e}")
-    return False
+    ips = []
+    for i in range(3):
+        try:
+            r = requests.get("https://api.ipify.org",
+                             proxies={"http": PROXY_LOCAL, "https": PROXY_LOCAL},
+                             timeout=15)
+            if r.status_code == 200 and r.text.strip():
+                ips.append(r.text.strip())
+        except Exception as e:
+            print(f"⚠️ 代理实测第 {i + 1} 次失败: {e}")
+        if i < 2:
+            time.sleep(1)
+    if not ips:
+        try:
+            r = requests.get("https://api.ip.sb/ip",
+                             proxies={"http": PROXY_LOCAL, "https": PROXY_LOCAL},
+                             timeout=15)
+            if r.status_code == 200:
+                print(f"✅ 代理实测可用（ipify 不通，退回 ip.sb），出口: {_mask_ip(r.text.strip())}")
+                return True
+            print(f"⚠️ 代理实测返回 HTTP {r.status_code}")
+        except Exception as e:
+            print(f"⚠️ 代理实测失败: {e}")
+        return False
+    uniq = sorted(set(ips))
+    print(f"✅ 代理实测可用，出口 IPv4: {', '.join(_mask_ip(x) for x in uniq)}")
+    if len(uniq) > 1:
+        print("⚠️ 节点出口在轮换！Turnstile 挑战与登录提交可能落在不同 IP，"
+              "600010 概率大增，建议换固定出口的节点。")
+    return True
+
 
 def _print_file_tail(path: str, n: int = 20):
     try:
@@ -287,541 +319,179 @@ def start_singbox(node_link: str) -> bool:
     return False
 # ============ 多节点代理管理 END ============
 
-#  js注入脚本
-_EXPAND_JS = """
-(function() {
-    var ts = document.querySelector('input[name="cf-turnstile-response"]');
-    if (!ts) return 'no-turnstile';
-    var el = ts;
-    for (var i = 0; i < 20; i++) {
-        el = el.parentElement;
-        if (!el) break;
-        var s = window.getComputedStyle(el);
-        if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
-            el.style.overflow = 'visible';
-        el.style.minWidth = 'max-content';
-    }
-    document.querySelectorAll('iframe').forEach(function(f){
-        if (f.src && f.src.includes('challenges.cloudflare.com')) {
-            f.style.width = '300px'; f.style.height = '65px';
-            f.style.minWidth = '300px';
-            f.style.visibility = 'visible'; f.style.opacity = '1';
-        }
-    });
-    return 'done';
-})()
-"""
+# ============ Turnstile 处理（CDP Mode 原生流程）============
+# 2026-12-30 修复（600010：两账号、两节点 8/8 全挂）：
+# 600010 是 CF 的通用挑战失败（判定自动化行为），不是 sitekey/配置错误。
+# 旧流程在挑战评估期间持续暴露信号：JS 灌账密（无键盘/焦点事件）、
+# _EXPAND_JS 改 Turnstile 容器与 iframe 尺寸、每 0.5s execute_script 轮询 token、
+# 手写 disconnect+xdotool 点击。且新版 SeleniumBase 打开 URL 后本就切到
+# CDP Mode，手写 disconnect/reconnect 会和它自己的模式切换打架。
+# 改为全程 CDP Mode + 官方 sb.solve_captcha()（Linux 官方推荐），
+# 不行再 gui_click_captcha（PyAutoGUI 真实鼠标）作第二机制，
+# 最后清 cookie 重开一次拿全新挑战。最多 3 次点击，不再同页连点 4 次烧 IP 信誉。
 
-_EXISTS_JS = """
-(function(){
-    return document.querySelector('input[name="cf-turnstile-response"]') !== null;
-})()
-"""
-
-_SOLVED_JS = """
-(function(){
-    var i = document.querySelector('input[name="cf-turnstile-response"]');
-    return !!(i && i.value && i.value.length > 20);
-})()
-"""
-
-_COORDS_JS = """
-(function(){
-    var iframes = document.querySelectorAll('iframe');
-    for (var i = 0; i < iframes.length; i++) {
-        var src = iframes[i].src || '';
-        if (src.includes('cloudflare') || src.includes('turnstile') || src.includes('challenges')) {
-            var r = iframes[i].getBoundingClientRect();
-            if (r.width > 0 && r.height > 0)
-                return {cx: Math.round(r.x + 30), cy: Math.round(r.y + r.height / 2)};
-        }
-    }
-    var inp = document.querySelector('input[name="cf-turnstile-response"]');
-    if (inp) {
-        var p = inp.parentElement;
-        for (var j = 0; j < 5; j++) {
-            if (!p) break;
-            var r = p.getBoundingClientRect();
-            if (r.width > 100 && r.height > 30)
-                return {cx: Math.round(r.x + 30), cy: Math.round(r.y + r.height / 2)};
-            p = p.parentElement;
-        }
-    }
-    return null;
-})()
-"""
-
-_WININFO_JS = """
-(function(){
-    return {
-        sx: window.screenX || 0,
-        sy: window.screenY || 0,
-        oh: window.outerHeight,
-        ih: window.innerHeight
-    };
-})()
-"""
-
-def js_fill_input(sb, selector: str, text: str):
-    safe_text = text.replace('\\', '\\\\').replace('"', '\\"')
-    sb.execute_script(f"""
-    (function(){{
-        var el = document.querySelector('{selector}');
-        if (!el) return;
-        var nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-        if (nativeInputValueSetter) {{
-            nativeInputValueSetter.call(el, "{safe_text}");
-        }} else {{
-            el.value = "{safe_text}";
-        }}
-        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-    }})()
-    """)
-
-# 🆕 修改：Turnstile 点击改为 UC 隐身流程 —— 点击瞬间断开 chromedriver，
-#          避免 CF 在「CDP 已连接」状态评估请求（正是 600010/300030 失败的直接诱因）
-
-_JS_MODE = {"expr": False}   # 仅作参考；不对时会自动切换
-
-def js_eval(sb, body_or_expr: str):
-    """在 SeleniumBase 里执行 JS 并取回值，兼容两套语义并自动纠错：
-      A) CDP Runtime.evaluate（表达式语义）：脚本是一个表达式，顶层不能写 return；
-      B) WebDriver execute_script（脚本体语义）：顶层必须写 return。
-    同一进程在 disconnect/reconnect 前后语义可能切换，所以不依赖一次性探测：
-    先按上次成功的形态试，拿不到值再换另一种形态。两条路都只试一次，绝不重复执行。"""
-    text = body_or_expr.strip()
-    if text.startswith("return"):
-        forms = [(text, _JS_MODE["expr"])]
-    else:
-        expr_form = text                    # A：裸表达式
-        body_form = "return " + text        # B：补 return
-        forms = [(expr_form, True), (body_form, False)]
-        if not _JS_MODE["expr"]:
-            forms.reverse()
-
-    results = []
-    for s, is_expr in forms:
-        try:
-            r = sb.execute_script(s)
-        except Exception as e:
-            results.append(e)
-            continue
-        if r is not None:
-            _JS_MODE["expr"] = is_expr
-            return r
-        results.append(None)                # 跑通但值为空（可能是合法的 null）
-
-    # 至少一种形态跑通了但值为空 → 合法的空结果（别抛）
-    if any(x is None for x in results):
-        return None
-    # 全部是异常：抛第一个方便诊断
-    for x in results:
-        if isinstance(x, Exception):
-            raise x
-    return None
-
-def _activate_window():
-    # 取最大的可见 chrome 窗口（页面窗口，非弹窗/提示框）
-    best, best_area = None, -1
-    for cls in ["chrome", "chromium", "Chromium", "Chrome", "google-chrome"]:
-        try:
-            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
-                               capture_output=True, text=True, timeout=3)
-            for w in [x for x in r.stdout.strip().split("\n") if x.strip()]:
-                g = subprocess.run(["xdotool", "getwindowgeometry", "--shell", w],
-                                   capture_output=True, text=True, timeout=3)
-                ww = hh = 0
-                for line in g.stdout.splitlines():
-                    if line.startswith("WIDTH="):  ww = int(line.split("=")[1] or 0)
-                    if line.startswith("HEIGHT="): hh = int(line.split("=")[1] or 0)
-                if ww * hh > best_area:
-                    best, best_area = w, ww * hh
-        except Exception:
-            pass
-    if best:
-        subprocess.run(["xdotool", "windowactivate", "--sync", best],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-        time.sleep(0.2)
-
-def _human_mouse_move(x: int, y: int):
-    """像人一样把鼠标从当前位置移到 (x, y)：分步 + 轻微抖动 + 随机停顿。"""
-    import random as _r
-    cx, cy = x, y
+def _ts_token_len(sb) -> int:
     try:
-        r = subprocess.run(["xdotool", "getmouselocation", "--shell"], capture_output=True, text=True, timeout=2)
-        for line in r.stdout.splitlines():
-            if line.startswith("X="): cx = int(line.split("=")[1] or x)
-            if line.startswith("Y="): cy = int(line.split("=")[1] or y)
+        n = sb.evaluate(
+            "(function(){var i=document.querySelector('input[name=\"cf-turnstile-response\"]');"
+            "var v=i?(i.value||''):'';"
+            "if(window.turnstile&&window.turnstile.getResponse){"
+            "var r=window.turnstile.getResponse()||'';if(r.length>v.length)v=r;}"
+            "return v.length;})()")
+        return int(n or 0)
     except Exception:
-        pass
+        return 0
 
-    steps = _r.randint(10, 18)
-    # ease-out: 先快后慢
-    prev = (cx, cy)
-    for i in range(1, steps + 1):
-        t = i / steps
-        e = 1 - (1 - t) ** 2
-        nx = int(cx + (x - cx) * e + _r.uniform(-2.5, 2.5))
-        ny = int(cy + (y - cy) * e + _r.uniform(-2.5, 2.5))
-        try:
-            subprocess.run(["xdotool", "mousemove", "--sync", str(nx), str(ny)],
-                           timeout=2, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
-        time.sleep(_r.uniform(0.02, 0.06))
-        prev = (nx, ny)
-    # 落点微调，最后停在真实点上
+def _ts_exists(sb) -> bool:
     try:
-        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=2, stderr=subprocess.DEVNULL)
+        return bool(sb.evaluate(
+            "!!document.querySelector('input[name=\"cf-turnstile-response\"]')"))
     except Exception:
-        pass
-    time.sleep(_r.uniform(0.12, 0.28))
+        return False
 
-def _xdotool_click(x: int, y: int):
-    """真实鼠标点击：激活窗口 → 近似人类轨迹移动 → 按下/抬起（中间有极短停顿）。"""
-    _activate_window()
-    _human_mouse_move(x, y)
-    try:
-        subprocess.run(["xdotool", "mousedown", "1"], timeout=2, stderr=subprocess.DEVNULL)
-        time.sleep(__import__("random").uniform(0.04, 0.09))
-        subprocess.run(["xdotool", "mouseup", "1"], timeout=2, stderr=subprocess.DEVNULL)
-    except Exception:
-        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+def _wait_token(sb, seconds: float) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if _ts_token_len(sb) > 20:
+            return True
+        time.sleep(1)
+    return _ts_token_len(sb) > 20
 
 def _install_ts_watcher(sb):
-    """在页面里挂一个 postMessage 监听，把 Turnstile 的事件名/错误码记到 window.__tslog，
-    失败时能把 CF 的 fail code 打出来（600010 / 110620 / 300030 等）。"""
+    """监听 Turnstile postMessage 事件并带时间戳记录，区分点击前/点击后失败。"""
     try:
-        js_eval(sb,
-            "(function(){if(window.__tslog)return 'ok';window.__tslog=[];"
+        sb.evaluate(
+            "(function(){if(window.__tslog)return 1;window.__tslog=[];"
             "window.addEventListener('message',function(e){try{var d=e.data;"
-            "if(d&&d.source==='cloudflare-challenge'&&(d.event==='fail'||d.event==='complete'||d.event==='interactiveTimeout')){"
-            "window.__tslog.push(d.event+(d.code?'('+d.code+')':''));}}catch(x){}},true);"
-            "return 'ok';})()")
+            "if(d&&d.source==='cloudflare-challenge'&&"
+            "(d.event==='fail'||d.event==='complete'||d.event==='interactiveTimeout')){"
+            "window.__tslog.push(new Date().toISOString().slice(11,19)+' '+d.event+"
+            "(d.code?'('+d.code+')':''));}}catch(x){}},true);return 1;})()")
     except Exception:
         pass
 
-def _ts_log_tail(sb, n=8) -> str:
+def _ts_log_tail(sb) -> str:
     try:
-        log = js_eval(sb, "(function(){return (window.__tslog||[]).slice(-%d).join(' , ');})()" % n)
-        return str(log or "")
+        return str(sb.evaluate("(window.__tslog||[]).slice(-8).join(' , ')") or "")
     except Exception:
         return ""
 
-def _turnstile_token(sb) -> str:
-    """读取当前 Turnstile token（先看官方 getResponse，再看兼容层隐藏域）"""
+def _save_shot(sb, name: str):
+    """截图前清空账密框：仓库公开，Actions artifact 谁都能下，别把邮箱发出去。"""
     try:
-        api = js_eval(sb, "(function(){return (window.turnstile && window.turnstile.getResponse) "
-                          "? String(window.turnstile.getResponse() || '') : '';})()") or ""
+        sb.evaluate(
+            "(function(){document.querySelectorAll("
+            "'input[name=\"email\"],input[name=\"password\"]')"
+            ".forEach(function(e){e.value='';});return 1;})()")
     except Exception:
-        api = ""
-    if len(api) > 20:
-        return api
+        pass
     try:
-        val = js_eval(sb, "(function(){var i = document.querySelector('input[name=\"cf-turnstile-response\"]');"
-                          "return i ? (i.value || '') : '';})()") or ""
-    except Exception:
-        val = ""
-    return val if len(val) > 20 else ""
-
-def _disconnect_cdp(sb):
-    """断开 chromedriver（UC 隐身态）"""
-    try:
-        drv = sb.driver
-        if hasattr(drv, "disconnect"):
-            drv.disconnect()
+        sb.save_screenshot(name)
+        print(f"📸 已保存截图 {name}（账密框已清空）")
     except Exception as e:
-        print(f"⚠️ disconnect 失败: {e}")
+        print(f"⚠️ 截图失败: {e}")
 
-def _reconnect_cdp(sb, timeout=2.0):
-    """重连 chromedriver（恢复 selenium 控制）"""
+def _fill(sb, selector: str, text: str, label: str):
+    """真实键盘输入（CDP），不用 JS 灌值；输入后核对长度，丢字则 set_value 补齐。"""
     try:
-        drv = sb.driver
-        if hasattr(drv, "reconnect"):
-            drv.reconnect(timeout)
+        sb.type(selector, text)
     except Exception as e:
-        print(f"⚠️ reconnect 失败: {e}")
-
-def _page_state(sb):
-    """返回 {hasEmail, hasTs, url, bodyHint}；读不到返回 {}。"""
+        print(f"⚠️ {label}键盘输入异常（{e}），改用 set_value")
+        sb.set_value(selector, text)
+        return
+    time.sleep(random.uniform(0.3, 0.8))
     try:
-        st = js_eval(sb,
-            "(function(){var e=document.querySelector('input[name=\"email\"]');"
-            "var t=document.querySelector('input[name=\"cf-turnstile-response\"]');"
-            "var b=(document.body&&document.body.innerText||'').slice(0,60);"
-            "return {hasEmail: !!e, hasTs: !!t, url: location.href.slice(0,120), hint: b};})()")
-        return st if isinstance(st, dict) else {}
+        n = sb.evaluate(
+            f"(function(){{var e=document.querySelector('{selector}');"
+            f"return e?(e.value||'').length:-1;}})()")
     except Exception:
-        return {}
-
-def _ensure_login_tab(sb, need_ts=True, wait_sec=0) -> bool:
-    """reconnect 后窗口/标签可能漂移：切回登录页标签。
-    need_ts=True 时要求 Turnstile 隐藏域已出现（脚本异步初始化，可能需等）。
-    wait_sec>0 时在判定失败前轮询等待（给异步加载留时间）。"""
-    def ok(st):
-        if not st.get("hasEmail"):
-            return False
-        return (not need_ts) or bool(st.get("hasTs"))
-
-    deadline = time.time() + wait_sec
-    while True:
-        st = _page_state(sb)
-        if ok(st):
-            return True
-        if time.time() >= deadline:
-            break
-        time.sleep(0.5)
-
-    try:
-        handles = sb.driver.window_handles
-    except Exception:
-        handles = []
-    for h in handles:
-        try:
-            sb.driver.switch_to.window(h)
-            if ok(_page_state(sb)):
-                return True
-        except Exception:
-            continue
-
-    st = _page_state(sb)
-    print(f"  ℹ️ 当前页面: {st.get('url', '?')} | hasEmail={st.get('hasEmail')} hasTs={st.get('hasTs')} body={st.get('hint','')[:40]!r}")
-    return False
-
-def _turnstile_rect_js() -> str:
-    """定位 Turnstile 组件容器（闭封 shadow 里的 iframe 查不到，只能量外层 .g-recaptcha /
-    隐藏域祖先的 rect）。返回视口坐标 {x,y,w,h}；并给出 elementFromPoint 命中信息用于安全检查。"""
-    return """
-    (function(){
-        var cands = [];
-        var g = document.querySelector('.g-recaptcha');
-        if (g) cands.push(g);
-        var c = document.querySelector('.cf-turnstile, [class*="turnstile"], [id*="turnstile"]');
-        if (c) cands.push(c);
-        var inp = document.querySelector('input[name="cf-turnstile-response"]');
-        if (inp) {
-            var p = inp;
-            for (var j = 0; j < 6 && p; j++) { cands.push(p); p = p.parentElement; }
-        }
-        for (var i = 0; i < cands.length; i++) {
-            var r = cands[i].getBoundingClientRect();
-            if (r.width > 50 && r.height > 20) {
-                var cx = r.x + 30, cy = r.y + r.height / 2;
-                var hit = document.elementFromPoint(cx, cy);
-                var inG = !!(g && hit && (hit === g || g.contains(hit))) || !!(g && hit && hit.contains && hit.contains(g));
-                return {x: r.x, y: r.y, w: r.width, h: r.height,
-                        hit: hit ? (hit.tagName + '.' + String(hit.className).slice(0, 24)) : null,
-                        hitInWidget: inG};
-            }
-        }
-        return null;
-    })()
-    """
-
-def _click_turnstile(sb, email="", password="") -> bool:
-    try:
-        rect = js_eval(sb, _turnstile_rect_js())
-    except Exception as e:
-        print(f"⚠️ 获取 Turnstile 坐标失败: {e}")
-        return False
-    if not rect:
-        print("⚠️ 无法定位 Turnstile 坐标（组件不在当前页？）")
-        print(f"   诊断: {_page_state(sb)}")
-        return False
-
-    # 视口坐标 → 屏幕坐标：用 WebDriver 的窗口矩形（可信）而不是 JS screenX/screenY
-    # （xvfb 无窗口管理器时两者可能不一致，这是上一轮点到提交按钮的元凶）
-    try:
-        win = sb.driver.get_window_rect()
-    except Exception:
-        try:
-            win = sb.get_window_rect()
-        except Exception:
-            win = {"x": 0, "y": 0, "width": 1280, "height": 840}
-    try:
-        inner_h = js_eval(sb, "(function(){return window.innerHeight || 0;})()") or 0
-    except Exception:
-        inner_h = 0
-
-    cx = rect["x"] + 30
-    cy = rect["y"] + rect["h"] / 2
-    if inner_h:
-        ax = int(win["x"] + cx)
-        ay = int(win["y"] + win["height"] - inner_h + cy)
-    else:
-        ax = int(win["x"] + cx)
-        ay = int(win["y"] + cy)
-
-    print(f"🖱️ 尝试点击 Turnstile ({ax}, {ay})  [rect={rect['x']:.0f},{rect['y']:.0f},{rect['w']:.0f}x{rect['h']:.0f} "
-          f"hit={rect.get('hit')} inWidget={rect.get('hitInWidget')} win={win.get('x')},{win.get('y')},{win.get('width')}x{win.get('height')} inner={inner_h:.0f}]")
-
-    # 安全检查：落点必须仍在组件容器内；否则宁可不点，避免点到提交按钮把表单发出去
-    if rect.get("hitInWidget") is False:
-        print("⚠️ 落点不在 Turnstile 容器内（命中了别的元素），放弃本次点击")
-        return False
-
-    # ★ 关键：先断开 CDP，再真实点击，CF 评估时看不到自动化连接
-    _disconnect_cdp(sb)
-    try:
-        _xdotool_click(ax, ay)
-        time.sleep(random.uniform(4.0, 5.8))   # 给 CF 评估留足时间（期间 CDP 保持断开）
-    finally:
-        _reconnect_cdp(sb, timeout=2.0)
-
-    return True
-
-def _recover_after_click(sb, email="", password="") -> bool:
-    """点击后如果页面被踢回登录页/清掉组件（例如误触提交得到 400 页），
-    重新打开登录页并回填账密，让下一次尝试有东西可点。"""
-    st = _page_state(sb)
-    hint = (st.get("hint") or "")
-    if "Complete the login verification" in hint:
-        print("⚠️ 页面提示『Complete the login verification and try again』—— 说明点击误提交了表单（没拿到 token）")
-    if _ensure_login_tab(sb, need_ts=False):
-        # 页面还在登录表单上，但组件可能没了：等一会儿看会不会加载出来
-        if _ensure_login_tab(sb, need_ts=True, wait_sec=6):
-            return True
-    else:
-        print(f"⚠️ 点击后页面状态异常（url={st.get('url','?')} body={hint[:50]!r}），重新打开登录页")
-    try:
-        sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
-        try:
-            sb.wait_for_element('input[name="email"]', timeout=15)
-        except Exception:
-            time.sleep(3)
-        try:
-            js_fill_input(sb, 'input[name="email"]', email or "")
-            js_fill_input(sb, 'input[name="password"]', password or "")
-            _install_ts_watcher(sb)
-        except Exception:
-            pass
-        return _ensure_login_tab(sb, need_ts=True, wait_sec=8)
-    except Exception as e:
-        print(f"⚠️ 重新打开登录页失败: {e}")
-        return False
+        n = -1
+    if n != len(text):
+        print(f"⚠️ {label}输入长度不符（{n}/{len(text)}），改用 set_value 补齐")
+        sb.set_value(selector, text)
 
 def handle_turnstile(sb, email="", password="") -> bool:
-    print("🔍 处理 Cloudflare Turnstile 验证...")
-    time.sleep(2)
-
-    if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
+    print("🔍 处理 Cloudflare Turnstile 验证（CDP Mode）...")
+    if _wait_token(sb, 4):
         print("✅ 已静默通过")
         return True
 
-    for _ in range(2):
-        try: js_eval(sb, _EXPAND_JS)
-        except Exception: pass
-        time.sleep(0.5)
-
-    # 部分情况：展开组件后 CF 会静默自行通过，先给 3~5 秒
-    for _ in range(5):
-        time.sleep(1)
-        if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
-            print("✅ 展开后静默通过")
-            return True
-
-    # 需要人工点选：最多 4 次（每次点击间隔拉长、不连点，避免触发 110620，
-    # 且每次点击都经过 disconnect 隐身流程）
-    for attempt in range(4):
-        if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
-            print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
-            return True
-        if not _ensure_login_tab(sb, need_ts=True, wait_sec=8):
-            if not _recover_after_click(sb, email, password):
-                break
-        try: js_eval(sb, _EXPAND_JS)
-        except Exception: pass
-        time.sleep(0.3)
-
-        clicked = _click_turnstile(sb, email, password)
-        if not clicked:
-            time.sleep(2)
-            continue
-
-        for _ in range(6):
-            time.sleep(0.5)
-            if js_eval(sb, _SOLVED_JS) or _turnstile_token(sb):
-                print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
-                return True
-
-        # 点击后失败：可能页面被踢回/表单被误提交，尝试恢复登录页再重试
-        ts_tail = _ts_log_tail(sb)
-        print(f"  ⚠️ 第 {attempt + 1} 次未通过，等待后重试..." + (f"  [TS事件: {ts_tail}]" if ts_tail else ""))
-        # 连续失败多半是 Turnstile 实例已进入失败态：重开登录页拿一个全新挑战（并重装 watcher）
+    mechanisms = [
+        ("solve_captcha(CDP点击)", lambda: sb.solve_captcha()),
+        ("gui_click_captcha(真实鼠标)", lambda: sb.gui_click_captcha()),
+    ]
+    for label, act in mechanisms:
+        tail = _ts_log_tail(sb)
+        if tail:
+            print(f"  ℹ️ 点击前 TS 事件: {tail}")
+        print(f"🖱️ 尝试 {label} ...")
         try:
-            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
-            try:
-                sb.wait_for_element('input[name="email"]', timeout=15)
-            except Exception:
-                time.sleep(3)
-            js_fill_input(sb, 'input[name="email"]', email or "")
-            js_fill_input(sb, 'input[name="password"]', password or "")
-            _install_ts_watcher(sb)
+            act()
         except Exception as e:
-            print(f"  ⚠️ 重开登录页失败: {e}")
-            if not _recover_after_click(sb, email, password):
-                pass
-        time.sleep(3)
+            print(f"  ⚠️ {label} 异常: {e}")
+            continue
+        if _wait_token(sb, 12):
+            print(f"✅ Turnstile 通过（{label}）")
+            return True
+        print(f"  ⚠️ {label} 未通过 [TS事件: {_ts_log_tail(sb) or '无'}]")
 
-    print("  ❌ Turnstile 4 次均失败")
+    # 最后一次：清 cookie 重开登录页，拿一个全新挑战再 solve 一次
+    print("🔄 清 cookie 重开登录页，再试一次 solve_captcha ...")
+    try:
+        sb.clear_cookies()
+    except Exception:
+        pass
+    try:
+        sb.goto(LOGIN_URL)
+        sb.wait_for_element('input[name="email"]', timeout=20)
+        _install_ts_watcher(sb)
+        _fill(sb, 'input[name="email"]', email, "邮箱")
+        _fill(sb, 'input[name="password"]', password, "密码")
+        if _wait_token(sb, 4):
+            print("✅ 重开后静默通过")
+            return True
+        sb.solve_captcha()
+        if _wait_token(sb, 12):
+            print("✅ Turnstile 通过（重开后 solve_captcha）")
+            return True
+        print(f"  ⚠️ 重开后仍未通过 [TS事件: {_ts_log_tail(sb) or '无'}]")
+    except Exception as e:
+        print(f"  ⚠️ 重开登录页失败: {e}")
     return False
 
+
 def login(sb, email: str, password: str, shot: str) -> bool:
-    print(f"🌐 打开登录页面: {LOGIN_URL}")
-    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
-    time.sleep(6)
-
-    print("⏳ 等待 Cloudflare 验证通过...")
-    cf_passed = False
-    for i in range(30):
-        page_src = sb.get_page_source() or ""
-        if 'input[name="email"]' in page_src.lower() or 'name="email"' in page_src.lower():
-            cf_passed = True
-            print(f"✅ Cloudflare 验证已通过（{i+1}s）")
-            break
-        time.sleep(1)
-    if not cf_passed:
-        print("⚠️ Cloudflare 验证可能未通过，继续尝试...")
-
+    print(f"🌐 打开登录页面（CDP Mode）: {LOGIN_URL}")
+    sb.activate_cdp_mode(LOGIN_URL)
     try:
-        sb.wait_for_element('input[name="email"]', timeout=15)
+        sb.wait_for_element('input[name="email"]', timeout=25)
     except Exception:
+        print("❌ 页面未加载出登录表单（Cloudflare 拦截页或页面改版）")
         try:
-            sb.wait_for_element('input[name="Email"]', timeout=5)
+            print(f"  当前 URL: {sb.get_current_url()} 标题: {sb.get_title()}")
         except Exception:
-            print("❌ 页面未加载出登录表单")
-            cur_url = sb.get_current_url()
-            page_title = sb.get_title() or ""
-            print(f"  当前 URL: {cur_url}")
-            print(f"  当前标题: {page_title}")
-            sb.save_screenshot(f"login_load_fail_{shot}.png")
-            return False
+            pass
+        _save_shot(sb, f"login_load_fail_{shot}.png")
+        return False
+    print("✅ 登录表单已加载")
 
     _install_ts_watcher(sb)
 
-    print("🍪 关闭可能的 Cookie 弹窗...")
     try:
-        for btn in sb.find_elements("button"):
-            if "Accept" in (btn.text or ""):
-                btn.click()
-                time.sleep(0.5)
-                break
+        sb.click_if_visible('button:contains("Accept")', timeout=2)
+        time.sleep(0.5)
     except Exception:
         pass
 
-    print(f"📧 填写邮箱...")
-    js_fill_input(sb, 'input[name="email"]', email)
-    time.sleep(0.3)
-
+    print("📧 填写邮箱...")
+    _fill(sb, 'input[name="email"]', email, "邮箱")
     print("🔑 填写密码...")
-    js_fill_input(sb, 'input[name="password"]', password)
-    time.sleep(1)
+    _fill(sb, 'input[name="password"]', password, "密码")
 
-    if js_eval(sb, _EXISTS_JS):
+    if _ts_exists(sb):
         if not handle_turnstile(sb, email, password):
             print("❌ 登录界面的 Turnstile 验证失败")
-            sb.save_screenshot(f"login_turnstile_fail_{shot}.png")
+            _save_shot(sb, f"login_turnstile_fail_{shot}.png")
             return False
     else:
         print("ℹ️ 未检测到 Turnstile")
@@ -829,23 +499,21 @@ def login(sb, email: str, password: str, shot: str) -> bool:
     print("🖱️ 点击登录按钮提交登录...")
     sb.click('button[type="submit"]')
 
-    print("⏳ 等待登录跳转...")
-    for _ in range(12):
+    for _ in range(15):
         time.sleep(1)
-        cur_url = sb.get_current_url().split('?')[0].lower()
-        page_title = sb.get_title() or ""
-        if cur_url.startswith("https://betadash.lunes.host") or "Lunes host | Account page" in page_title.lower():
-            break
+        try:
+            cur = (sb.get_current_url() or "").split('?')[0].lower()
+            title = sb.get_title() or ""
+        except Exception:
+            continue
+        if "login" not in cur:
+            print(f"✅ 登录成功！(URL: {cur}, Title: {title})")
+            return True
 
-    cur_url = sb.get_current_url().split('?')[0].lower()
-    page_title = sb.get_title() or ""
-    if "login" not in cur_url and "account" in page_title.lower():
-        print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {page_title})")
-        return True
-
-    print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {page_title})")
-    sb.save_screenshot(f"login_failed_{shot}.png")
+    print(f"❌ 登录失败，页面未跳转。(URL: {sb.get_current_url()}, Title: {sb.get_title()})")
+    _save_shot(sb, f"login_failed_{shot}.png")
     return False
+
 
 # 访问服务器页面
 def visit_server(sb) -> (bool, dict):
@@ -856,41 +524,38 @@ def visit_server(sb) -> (bool, dict):
         print("❌ 未找到服务器卡片（可能没有服务器）")
         return False, {"error": "未找到服务器卡片，可能账户无服务器"}
 
-    cards = sb.find_elements('a.server-card')
-    if not cards:
+    try:
+        hrefs = sb.evaluate(
+            "Array.from(document.querySelectorAll('a.server-card')).map(function(a){return a.href;})") or []
+    except Exception:
+        hrefs = []
+    if not hrefs:
         return False, {"error": "未找到服务器卡片"}
-
-    card = cards[0]
-    href = card.get_attribute('href')
-    if not href:
-        return False, {"error": "卡片缺少 href 属性"}
+    href = hrefs[0]
 
     match = re.search(r'/servers/(\d+)', href)
     if not match:
-        # 🆕 修改：日志脱敏，href 细节只进 TG 推送
         return False, {"error": "无法从卡片 href 解析服务器 ID",
                        "error_tg": f"无法从 href 解析服务器 ID: {href}"}
     server_id = match.group(1)
 
-    # 🆕 修改：日志脱敏——Actions 日志不打印服务器 ID/名称（防平台识别拉黑），TG 推送仍带完整信息
-    print("🖱️ 点击服务器卡片")
-    card.click()
+    # 日志脱敏：Actions 日志不打印服务器 ID/名称，TG 推送仍带完整信息
+    print("🖱️ 打开服务器页面")
+    sb.goto(href)
     time.sleep(3)
 
     expected_url_prefix = f"https://betadash.lunes.host/servers/{server_id}"
     for _ in range(10):
-        cur_url = sb.get_current_url().split('?')[0]
+        cur_url = (sb.get_current_url() or "").split('?')[0]
         if cur_url == expected_url_prefix:
             break
         time.sleep(1)
     else:
-        # error 给日志用（脱敏）；error_tg 给推送用（含当前 URL，便于排查）
         return False, {"server_id": server_id,
                        "error": "跳转后 URL 不匹配",
                        "error_tg": f"跳转后 URL 不匹配，当前: {sb.get_current_url()}"}
 
     page_title = sb.get_title() or ""
-    server_name = ""
     if "Server " in page_title:
         server_name = page_title.split("Server ", 1)[-1].strip()
     else:
@@ -898,6 +563,7 @@ def visit_server(sb) -> (bool, dict):
 
     print("✅ 成功访问服务器")
     return True, {"server_id": server_id, "server_name": server_name}
+
 
 # 🆕 修改：单账号流程新增 node_link / proxy_label 入参——
 #           启动浏览器前先用本账号分到的节点重启 sing-box，结束后再杀掉
@@ -913,7 +579,7 @@ def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
     if node_link:
         print(f"🌐 {name} 分配出口: {proxy_label}")
         if start_singbox(node_link):
-            sb_kwargs["proxy"] = PROXY_LOCAL
+            sb_kwargs["proxy"] = PROXY_SB
         else:
             proxy_label = f"{proxy_label}(启动失败,降级直连)"
             print(f"⚠️ {name} 代理启动失败，本账号走直连")
@@ -924,10 +590,11 @@ def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
         with SB(**sb_kwargs) as sb:
             print("✅ 浏览器已启动")
             try:
-                sb.open("https://api.ip.sb/ip")
-                print(f"🌐 当前出口真实 IP: {sb.get_text('body')}")
+                print(f"🧭 UA: {sb.get_user_agent()}")
             except Exception:
                 pass
+            # 不再登录前 sb.open(ip 查询站)：普通导航会把会话切进 CDP Mode，
+            # 还多一次无谓的指纹暴露；出口已由 verify_proxy() 采样确认。
 
             if login(sb, acc["email"], acc["password"], acc["shot"]):
                 success, info = visit_server(sb)
@@ -962,7 +629,11 @@ def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
             stop_singbox()
 
 def main():
-    sb_kwargs = {"uc": True, "headless": False}
+    print(f"🧭 SeleniumBase {seleniumbase.__version__}")
+    # incognito：官方文档说部分站点不用会识别出自动化；
+    # xvfb=True：SB 自带虚拟显示，workflow 不要再套 xvfb-run 双层显示
+    # （旧日志窗口偏移 win=20,54 就是双层显示下几何对不齐的痕迹）。
+    sb_kwargs = {"uc": True, "incognito": True, "locale": "en", "xvfb": True}
 
     # 🆕 修改：代理来源改为解析 NODE_LINK 多行节点（优先级最高）
     nodes = parse_node_links()
@@ -973,7 +644,7 @@ def main():
         is_proxy = os.environ.get("IS_PROXY", "false").lower() == "true"
         if is_proxy:
             print(f"🔗 未配置 NODE_LINK，沿用 IS_PROXY 旧逻辑: {PROXY_LOCAL}")
-            sb_kwargs["proxy"] = PROXY_LOCAL
+            sb_kwargs["proxy"] = PROXY_SB
         else:
             print("🌐 未配置 NODE_LINK 代理，直连访问")
 

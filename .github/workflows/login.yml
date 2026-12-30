@@ -61,6 +61,9 @@ jobs:
           # Cookie 会话（可选，推荐）：手动登录后复制的整串 Cookie，配置后免 Turnstile
           LUNES_COOKIE: ${{ secrets.LUNES_COOKIE }}
           LUNES_COOKIE1: ${{ secrets.LUNES_COOKIE1 }}
+          # 手动登录时浏览器的 User-Agent 整串（cf_clearance 绑定 UA，推荐填）
+          LUNES_UA: ${{ secrets.LUNES_UA }}
+          LUNES_UA1: ${{ secrets.LUNES_UA1 }}
         # SB(xvfb=True) 自带虚拟显示，不要再套 xvfb-run 双层显示
         run: python3 -u app.py
 

@@ -22,12 +22,18 @@ TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""    # bot token,可选
 EMAIL1       = os.environ.get("LUNES_EMAIL1") or ""    # 登录邮箱（账号2）
 PASSWORD1    = os.environ.get("LUNES_PASSWORD1") or "" # 登录密码（账号2）
 
+# Cookie 会话（可选，强烈推荐）：手动登录后从浏览器复制的整串 Cookie 请求头。
+# 配置后优先用 Cookie 直接访问服务器页续期，完全绕开 Turnstile；
+# Cookie 过期则回退浏览器登录。Cookie 等同登录凭证，只放 GitHub Secrets。
+COOKIE       = os.environ.get("LUNES_COOKIE") or ""    # 账号1 Cookie
+COOKIE1      = os.environ.get("LUNES_COOKIE1") or ""   # 账号2 Cookie
+
 # 账号列表——只收集「邮箱+密码都齐全」的账号，main 里依次执行
 ACCOUNTS = []
 if EMAIL and PASSWORD:
-    ACCOUNTS.append({"name": "账号1", "email": EMAIL,  "password": PASSWORD,  "shot": "acc1", "flag": "🇺🇸"})
+    ACCOUNTS.append({"name": "账号1", "email": EMAIL,  "password": PASSWORD,  "shot": "acc1", "flag": "🇺🇸", "cookie": COOKIE})
 if EMAIL1 and PASSWORD1:
-    ACCOUNTS.append({"name": "账号2", "email": EMAIL1, "password": PASSWORD1, "shot": "acc2", "flag": "🇩🇪"})
+    ACCOUNTS.append({"name": "账号2", "email": EMAIL1, "password": PASSWORD1, "shot": "acc2", "flag": "🇩🇪", "cookie": COOKIE1})
 
 LOGIN_URL = "https://betadash.lunes.host/login?next=/"
 
@@ -556,6 +562,52 @@ def login(sb, email: str, password: str, shot: str) -> bool:
     return False
 
 
+# ============ Cookie 会话续期（免 Turnstile）============
+# 2026-12-30 v3 实测：指纹对齐后真实鼠标/CDP 点击仍 600010，
+# 判定为节点 IP 信誉/机房属性问题，点击方式已无可改。
+# 改走会话复用：手动登录一次拿 Cookie，脚本带 Cookie 访问服务器页完成续期动作，
+# 和浏览器登录后 visit_server 做的是同一件事，只是不再过 Turnstile。
+def cookie_renew(cookie: str, use_proxy: bool):
+    """返回 (status, info)：status = ok / expired / error。"""
+    headers = {
+        "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"),
+        "Cookie": cookie.strip(),
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    proxies = {"http": PROXY_LOCAL, "https": PROXY_LOCAL} if use_proxy else None
+    s = requests.Session()
+    try:
+        r = s.get("https://betadash.lunes.host/", headers=headers,
+                  proxies=proxies, timeout=25)
+    except Exception as e:
+        return "error", {"error": f"Cookie 请求异常: {e}"}
+    if "/login" in (r.url or ""):
+        return "expired", {"error": "Cookie 已过期（被重定向到登录页）"}
+    if r.status_code != 200:
+        return "error", {"error": f"首页 HTTP {r.status_code}（可能被 Cloudflare 拦）"}
+    m = re.search(r'href="((?:https://betadash\.lunes\.host)?/servers/(\d+))"', r.text or "")
+    if not m:
+        if "Just a moment" in (r.text or "") or "challenges.cloudflare.com" in (r.text or ""):
+            return "error", {"error": "首页撞上 Cloudflare 挑战页"}
+        return "error", {"error": "首页未找到服务器卡片（Cookie 可能已失效或页面改版）"}
+    server_path, server_id = m.group(1), m.group(2)
+    if server_path.startswith("/"):
+        server_path = "https://betadash.lunes.host" + server_path
+    try:
+        r2 = s.get(server_path, headers=headers, proxies=proxies, timeout=25)
+    except Exception as e:
+        return "error", {"error": f"服务器页请求异常: {e}", "server_id": server_id}
+    if "/login" in (r2.url or ""):
+        return "expired", {"error": "Cookie 已过期（服务器页被重定向到登录页）",
+                           "server_id": server_id}
+    if r2.status_code != 200:
+        return "error", {"error": f"服务器页 HTTP {r2.status_code}", "server_id": server_id}
+    tm = re.search(r"<title>(.*?)</title>", r2.text or "", re.S)
+    title = (tm.group(1).strip() if tm else "")
+    server_name = title.split("Server ", 1)[-1].strip() if "Server " in title else f"ID {server_id}"
+    return "ok", {"server_id": server_id, "server_name": server_name}
+
 # 访问服务器页面
 def visit_server(sb) -> (bool, dict):
     print("🔍 正在查找服务器卡片...")
@@ -616,16 +668,39 @@ def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
 
     sb_kwargs = dict(base_kwargs)   # 🆕 复制一份，避免代理配置串到其他账号
 
-    # 🆕 新增：按节点启动本账号专属代理；启动失败则降级直连
+    # 按节点启动本账号专属代理；启动失败则降级直连
+    proxy_ok = False
     if node_link:
         print(f"🌐 {name} 分配出口: {proxy_label}")
         if start_singbox(node_link):
             sb_kwargs["proxy"] = PROXY_SB
+            proxy_ok = True
         else:
             proxy_label = f"{proxy_label}(启动失败,降级直连)"
             print(f"⚠️ {name} 代理启动失败，本账号走直连")
     else:
         print(f"🌐 {name} 未分配节点，直连访问")
+
+    # Cookie 会话优先：成功直接完成续期，不开浏览器、不过 Turnstile
+    cookie_note = ""
+    if acc.get("cookie"):
+        print("🍪 检测到 Cookie 配置，先试 Cookie 会话续期...")
+        status, info = cookie_renew(acc["cookie"], use_proxy=proxy_ok)
+        if status == "ok":
+            print("✅ Cookie 会话续期成功（免 Turnstile）")
+            extra = (f"服务器: {info['server_name']}\n"
+                     f"ID: {info['server_id']}\n"
+                     f"🌐 出口: {proxy_label}\n"
+                     f"🍪 方式: Cookie 会话")
+            send_tg_message("✅", "续期成功", extra, email=acc["email"], name=name, flag=acc["flag"])
+            if node_link:
+                stop_singbox()
+            return True
+        print(f"⚠️ Cookie 续期未成功（{status}）: {info.get('error', '')}，回退浏览器登录")
+        if status == "expired":
+            cookie_note = "\n🍪 Cookie 已过期，请手动重新登录并更新 GitHub Secret"
+    else:
+        print("ℹ️ 未配置 Cookie，走浏览器登录（需过 Turnstile）")
 
     # 浏览器时区对齐出口 IP 时区（verify_proxy 已查好 EXIT_TZ）
     if EXIT_TZ:
@@ -665,7 +740,7 @@ def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
                     return False
             else:
                 print(f"\n❌ {name} 登录失败，终止该账号后续续期操作。")
-                send_tg_message("❌", "登录失败", f"🌐 出口: {proxy_label}",
+                send_tg_message("❌", "登录失败", f"🌐 出口: {proxy_label}{cookie_note}",
                                 email=acc["email"], name=name, flag=acc["flag"])
                 return False
     except Exception as e:

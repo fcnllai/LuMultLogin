@@ -33,6 +33,7 @@ LOGIN_URL = "https://betadash.lunes.host/login?next=/"
 
 PROXY_LOCAL  = "http://127.0.0.1:1081"   # sing-box 本地监听地址（requests 用）
 PROXY_SB     = "127.0.0.1:1081"          # SB proxy 参数用 host:port 格式，不要带 http:// 前缀
+EXIT_TZ      = ""                        # verify_proxy() 查到的出口时区，启动浏览器前对齐 TZ
 PROXY_PORT   = 1081
 SETUP_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "setup_proxy.sh")
 
@@ -163,6 +164,19 @@ def verify_proxy() -> bool:
         return False
     uniq = sorted(set(ips))
     print(f"✅ 代理实测可用，出口 IPv4: {', '.join(_mask_ip(x) for x in uniq)}")
+    # 查出口时区：浏览器 TZ 默认是 runner 的 UTC，和出口 IP 地理时区对不上是
+    # CF 的指纹信号之一。查到后 run_account 启动浏览器前把 TZ 环境变量对齐。
+    global EXIT_TZ
+    try:
+        r = requests.get("http://ip-api.com/json/?fields=status,timezone",
+                         proxies={"http": PROXY_LOCAL, "https": PROXY_LOCAL},
+                         timeout=10)
+        tz = (r.json() or {}).get("timezone") or ""
+        if tz:
+            EXIT_TZ = tz
+            print(f"🕐 出口时区: {tz}（浏览器 TZ 将对齐）")
+    except Exception:
+        pass
     if len(uniq) > 1:
         print("⚠️ 节点出口在轮换！Turnstile 挑战与登录提交可能落在不同 IP，"
               "600010 概率大增，建议换固定出口的节点。")
@@ -354,7 +368,7 @@ def _wait_token(sb, seconds: float) -> bool:
     while time.time() < deadline:
         if _ts_token_len(sb) > 20:
             return True
-        time.sleep(1)
+        time.sleep(2)
     return _ts_token_len(sb) > 20
 
 def _install_ts_watcher(sb):
@@ -410,15 +424,32 @@ def _fill(sb, selector: str, text: str, label: str):
         print(f"⚠️ {label}输入长度不符（{n}/{len(text)}），改用 set_value 补齐")
         sb.set_value(selector, text)
 
-def handle_turnstile(sb, email="", password="") -> bool:
-    print("🔍 处理 Cloudflare Turnstile 验证（CDP Mode）...")
-    if _wait_token(sb, 4):
+def _gui_click_captcha(sb):
+    """PyAutoGUI 真实鼠标点击。注意方法在 sb.cdp 下，sb.gui_click_captcha 不存在
+    （v2 写错了，第二机制根本没跑到，日志里是 AttributeError）。"""
+    cdp = getattr(sb, "cdp", None)
+    fn = getattr(cdp, "gui_click_captcha", None) if cdp else None
+    if fn is None:
+        fn = getattr(sb, "uc_gui_click_captcha", None)
+    if fn is None:
+        raise AttributeError("gui_click_captcha 不可用（sb.cdp 与 uc_ 都没有）")
+    fn()
+
+def handle_turnstile(sb) -> bool:
+    print("🔍 处理 Cloudflare Turnstile 验证（CDP Mode，先验证后填账密）...")
+    # 点击前停留一会儿：给 widget 收集信号的时间，也像真人先看页面；
+    # 期间可能静默通过。v2 是填完账密立刻点，太急。
+    settle = random.uniform(6, 10)
+    print(f"⏳ 停留 {settle:.0f} 秒等 widget 就绪...")
+    if _wait_token(sb, settle):
         print("✅ 已静默通过")
         return True
 
+    # 真实鼠标优先：solve_captcha 是 CDP 合成鼠标事件（无 OS 层移动轨迹），
+    # 2026-12-30 实测仍被 600010 拒；gui 是 PyAutoGUI 真实移动+点击。
     mechanisms = [
+        ("gui_click_captcha(真实鼠标)", lambda: _gui_click_captcha(sb)),
         ("solve_captcha(CDP点击)", lambda: sb.solve_captcha()),
-        ("gui_click_captcha(真实鼠标)", lambda: sb.gui_click_captcha()),
     ]
     for label, act in mechanisms:
         tail = _ts_log_tail(sb)
@@ -434,9 +465,10 @@ def handle_turnstile(sb, email="", password="") -> bool:
             print(f"✅ Turnstile 通过（{label}）")
             return True
         print(f"  ⚠️ {label} 未通过 [TS事件: {_ts_log_tail(sb) or '无'}]")
+        time.sleep(random.uniform(2, 4))
 
-    # 最后一次：清 cookie 重开登录页，拿一个全新挑战再 solve 一次
-    print("🔄 清 cookie 重开登录页，再试一次 solve_captcha ...")
+    # 最后一次：清 cookie 重开登录页，拿一个全新挑战再试真实鼠标
+    print("🔄 清 cookie 重开登录页，再试一次 gui_click_captcha ...")
     try:
         sb.clear_cookies()
     except Exception:
@@ -445,20 +477,17 @@ def handle_turnstile(sb, email="", password="") -> bool:
         sb.goto(LOGIN_URL)
         sb.wait_for_element('input[name="email"]', timeout=20)
         _install_ts_watcher(sb)
-        _fill(sb, 'input[name="email"]', email, "邮箱")
-        _fill(sb, 'input[name="password"]', password, "密码")
-        if _wait_token(sb, 4):
+        if _wait_token(sb, random.uniform(6, 10)):
             print("✅ 重开后静默通过")
             return True
-        sb.solve_captcha()
+        _gui_click_captcha(sb)
         if _wait_token(sb, 12):
-            print("✅ Turnstile 通过（重开后 solve_captcha）")
+            print("✅ Turnstile 通过（重开后 gui_click_captcha）")
             return True
         print(f"  ⚠️ 重开后仍未通过 [TS事件: {_ts_log_tail(sb) or '无'}]")
     except Exception as e:
         print(f"  ⚠️ 重开登录页失败: {e}")
     return False
-
 
 def login(sb, email: str, password: str, shot: str) -> bool:
     print(f"🌐 打开登录页面（CDP Mode）: {LOGIN_URL}")
@@ -477,24 +506,36 @@ def login(sb, email: str, password: str, shot: str) -> bool:
 
     _install_ts_watcher(sb)
 
+    # 指纹摘要（时区/语言/屏幕/核心数）：下轮若还挂，先看这里和出口对不对得上
+    try:
+        fp = sb.evaluate(
+            "JSON.stringify({tz:Intl.DateTimeFormat().resolvedOptions().timeZone,"
+            "lang:navigator.language,screen:screen.width+'x'+screen.height,"
+            "dpr:window.devicePixelRatio,cores:navigator.hardwareConcurrency})")
+        print(f"🧭 指纹: {fp}")
+    except Exception:
+        pass
+
     try:
         sb.click_if_visible('button:contains("Accept")', timeout=2)
         time.sleep(0.5)
     except Exception:
         pass
 
-    print("📧 填写邮箱...")
-    _fill(sb, 'input[name="email"]', email, "邮箱")
-    print("🔑 填写密码...")
-    _fill(sb, 'input[name="password"]', password, "密码")
-
+    # 先过 Turnstile 再填账密（官方 GitLab 示例就是这个顺序；
+    # token 有效期 300 秒，填表几秒钟不耽误）
     if _ts_exists(sb):
-        if not handle_turnstile(sb, email, password):
+        if not handle_turnstile(sb):
             print("❌ 登录界面的 Turnstile 验证失败")
             _save_shot(sb, f"login_turnstile_fail_{shot}.png")
             return False
     else:
         print("ℹ️ 未检测到 Turnstile")
+
+    print("📧 填写邮箱...")
+    _fill(sb, 'input[name="email"]', email, "邮箱")
+    print("🔑 填写密码...")
+    _fill(sb, 'input[name="password"]', password, "密码")
 
     print("🖱️ 点击登录按钮提交登录...")
     sb.click('button[type="submit"]')
@@ -586,6 +627,15 @@ def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
     else:
         print(f"🌐 {name} 未分配节点，直连访问")
 
+    # 浏览器时区对齐出口 IP 时区（verify_proxy 已查好 EXIT_TZ）
+    if EXIT_TZ:
+        os.environ["TZ"] = EXIT_TZ
+        try:
+            time.tzset()
+        except Exception:
+            pass
+        print(f"🕐 浏览器 TZ 已设为 {EXIT_TZ}")
+
     try:
         with SB(**sb_kwargs) as sb:
             print("✅ 浏览器已启动")
@@ -652,14 +702,20 @@ def main():
         print("❌ 未配置任何账号（LUNES_EMAIL/LUNES_PASSWORD 均为空），退出。")
         return
 
-    print(f"📋 共配置 {len(ACCOUNTS)} 个账号，依次执行。")
+    only = (os.environ.get("ONLY_ACCOUNT") or "").strip()
+    accounts = ACCOUNTS
+    if only in ("1", "2") and int(only) <= len(ACCOUNTS):
+        accounts = [ACCOUNTS[int(only) - 1]]
+        print(f"🎯 ONLY_ACCOUNT={only}，本次只跑{accounts[0]['name']}（测试模式）")
+    print(f"📋 共配置 {len(ACCOUNTS)} 个账号，本次执行 {len(accounts)} 个。")
 
     results = []
-    for idx, acc in enumerate(ACCOUNTS):
-        node, label = assign_node(nodes, idx)   # 🆕 每个账号领自己的节点
+    for idx, acc in enumerate(accounts):
+        real_idx = ACCOUNTS.index(acc)          # 节点按账号原序号分配，单跑也不串
+        node, label = assign_node(nodes, real_idx)
         ok = run_account(sb_kwargs, acc, node, label)
         results.append((acc["name"], ok))
-        if idx < len(ACCOUNTS) - 1:
+        if idx < len(accounts) - 1:
             wait_seconds = random.randint(60, 180)
             print(f"\n⏳ 随机等待 {wait_seconds} 秒（约 {wait_seconds / 60:.1f} 分钟）后执行下一账号，避免多账号行为过于规律...")
             time.sleep(wait_seconds)

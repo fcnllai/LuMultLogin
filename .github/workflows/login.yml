@@ -58,6 +58,9 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           ONLY_ACCOUNT: ${{ inputs.only_account }}
+          # Cookie 会话（可选，推荐）：手动登录后复制的整串 Cookie，配置后免 Turnstile
+          LUNES_COOKIE: ${{ secrets.LUNES_COOKIE }}
+          LUNES_COOKIE1: ${{ secrets.LUNES_COOKIE1 }}
         # SB(xvfb=True) 自带虚拟显示，不要再套 xvfb-run 双层显示
         run: python3 -u app.py
 

@@ -27,8 +27,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk             fonts-noto-color-emoji fonts-dejavu-core fonts-liberation2 fonts-roboto             fonts-open-sans fonts-lato fonts-freefont-ttf fonts-ubuntu             libvulkan1 libnss3 libatk-bridge2.0-0 libcups2 libxcomposite1 libxrandr2             libgbm1 libpango-1.0-0 libcairo2 libxkbcommon0 python3-tk
-          pip install seleniumbase aiohttp requests
-          seleniumbase install chromedriver
+          # 固定 SB 版本：CF/SB 变化要可控，不要每次跑都吃最新版；升级时手动改这里
+          pip install seleniumbase==4.60.5 aiohttp requests
+          # CDP Mode 不需要单独装 chromedriver，SB 会按 Chrome 版本自动匹配
 
       # 🆕 修改：原「设置sing-box代理转发」步骤改为只下载安装脚本。
       # 真正的 sing-box 启动改由 app.py 按账号逐节点调用本脚本完成：
@@ -50,9 +51,18 @@ jobs:
           NODE_LINK: ${{ secrets.NODE_LINK }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
-          python3 app.py
+        # SB(xvfb=True) 自带虚拟显示，不要再套 xvfb-run 双层显示
+        run: python3 -u app.py
+
+      # 失败截图上传（代码里截图前已清空账密框；旧版只存本地，跑完就丢，等于没截）
+      - name: 📸 上传失败截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: login-screenshots
+          path: "*.png"
+          if-no-files-found: ignore
+          retention-days: 3
 
       # 兜底：清理可能残留的 sing-box 进程
       - name: 🧹 清理 sing-box 进程

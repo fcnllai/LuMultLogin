@@ -25,15 +25,19 @@ PASSWORD1    = os.environ.get("LUNES_PASSWORD1") or "" # 登录密码（账号2�
 # Cookie 会话（可选，强烈推荐）：手动登录后从浏览器复制的整串 Cookie 请求头。
 # 配置后优先用 Cookie 直接访问服务器页续期，完全绕开 Turnstile；
 # Cookie 过期则回退浏览器登录。Cookie 等同登录凭证，只放 GitHub Secrets。
-COOKIE       = os.environ.get("LUNES_COOKIE") or ""    # 账号1 Cookie
+COOKIE       = os.environ.get("LUNES_COOKIE") or ""    # 账号1 Cookie（整串，含 session 与 cf_clearance）
 COOKIE1      = os.environ.get("LUNES_COOKIE1") or ""   # 账号2 Cookie
+# cf_clearance 绑定签发时的浏览器 UA，脚本 UA 必须和手动登录时一致；
+# 从浏览器请求头里复制 User-Agent 整串填到 LUNES_UA / LUNES_UA1（可选但推荐）
+COOKIE_UA    = os.environ.get("LUNES_UA") or ""
+COOKIE_UA1   = os.environ.get("LUNES_UA1") or ""
 
 # 账号列表——只收集「邮箱+密码都齐全」的账号，main 里依次执行
 ACCOUNTS = []
 if EMAIL and PASSWORD:
-    ACCOUNTS.append({"name": "账号1", "email": EMAIL,  "password": PASSWORD,  "shot": "acc1", "flag": "🇺🇸", "cookie": COOKIE})
+    ACCOUNTS.append({"name": "账号1", "email": EMAIL,  "password": PASSWORD,  "shot": "acc1", "flag": "🇺🇸", "cookie": COOKIE, "ua": COOKIE_UA})
 if EMAIL1 and PASSWORD1:
-    ACCOUNTS.append({"name": "账号2", "email": EMAIL1, "password": PASSWORD1, "shot": "acc2", "flag": "🇩🇪", "cookie": COOKIE1})
+    ACCOUNTS.append({"name": "账号2", "email": EMAIL1, "password": PASSWORD1, "shot": "acc2", "flag": "🇩🇪", "cookie": COOKIE1, "ua": COOKIE_UA1})
 
 LOGIN_URL = "https://betadash.lunes.host/login?next=/"
 
@@ -567,10 +571,19 @@ def login(sb, email: str, password: str, shot: str) -> bool:
 # 判定为节点 IP 信誉/机房属性问题，点击方式已无可改。
 # 改走会话复用：手动登录一次拿 Cookie，脚本带 Cookie 访问服务器页完成续期动作，
 # 和浏览器登录后 visit_server 做的是同一件事，只是不再过 Turnstile。
-def cookie_renew(cookie: str, use_proxy: bool):
-    """返回 (status, info)：status = ok / expired / error。"""
+def cookie_renew(cookie: str, use_proxy: bool, ua: str = ""):
+    """返回 (status, info)：status = ok / expired / error。
+    Cookie 必须整串：session（登录态）+ cf_clearance（CF 放行凭证）缺一不可。
+    cf_clearance 绑定签发时的 IP 与 UA，UA 不一致会被 CF 重新挑战。"""
+    names = [p.split("=", 1)[0].strip() for p in cookie.split(";") if "=" in p]
+    print(f"🍪 Cookie 组成: {', '.join(names) or '（解析不出，格式可能不对）'}")
+    if "cf_clearance" not in names:
+        print("⚠️ Cookie 里没有 cf_clearance，请求大概率被 Cloudflare 挑战拦下；"
+              "请复制整串 Cookie 请求头，不要只填 session")
+    if not any("session" in n.lower() for n in names):
+        print("⚠️ Cookie 里没有 session 类字段，可能没有登录态")
     headers = {
-        "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "User-Agent": ua.strip() or ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                        "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"),
         "Cookie": cookie.strip(),
         "Accept": "text/html,application/xhtml+xml",
@@ -685,7 +698,7 @@ def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
     cookie_note = ""
     if acc.get("cookie"):
         print("🍪 检测到 Cookie 配置，先试 Cookie 会话续期...")
-        status, info = cookie_renew(acc["cookie"], use_proxy=proxy_ok)
+        status, info = cookie_renew(acc["cookie"], use_proxy=proxy_ok, ua=acc.get("ua", ""))
         if status == "ok":
             print("✅ Cookie 会话续期成功（免 Turnstile）")
             extra = (f"服务器: {info['server_name']}\n"

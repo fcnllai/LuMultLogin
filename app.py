@@ -575,8 +575,15 @@ def cookie_renew(cookie: str, use_proxy: bool, ua: str = ""):
     """返回 (status, info)：status = ok / expired / error。
     Cookie 必须整串：session（登录态）+ cf_clearance（CF 放行凭证）缺一不可。
     cf_clearance 绑定签发时的 IP 与 UA，UA 不一致会被 CF 重新挑战。"""
-    names = [p.split("=", 1)[0].strip() for p in cookie.split(";") if "=" in p]
-    print(f"🍪 Cookie 组成: {', '.join(names) or '（解析不出，格式可能不对）'}")
+    # 格式清洗：用户可能把整行 "Cookie: xxx" 或带引号/换行的文本粘进 Secret
+    cookie = cookie.strip().strip('"').strip("'").strip()
+    if cookie.lower().startswith("cookie:"):
+        cookie = cookie.split(":", 1)[1].strip()
+    cookie = cookie.replace("\r", "").replace("\n", "")
+    pairs = [p.strip() for p in cookie.split(";") if "=" in p]
+    names = [p.split("=", 1)[0].strip() for p in pairs]
+    lens = [len(p.split("=", 1)[1].strip()) for p in pairs]
+    print(f"🍪 Cookie 组成: {', '.join(f'{n}(值长{l})' for n, l in zip(names, lens)) or '（解析不出，格式可能不对）'}")
     if "cf_clearance" not in names:
         print("⚠️ Cookie 里没有 cf_clearance，请求大概率被 Cloudflare 挑战拦下；"
               "请复制整串 Cookie 请求头，不要只填 session")
@@ -585,18 +592,45 @@ def cookie_renew(cookie: str, use_proxy: bool, ua: str = ""):
     headers = {
         "User-Agent": ua.strip() or ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                        "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"),
-        "Cookie": cookie.strip(),
-        "Accept": "text/html,application/xhtml+xml",
+        "Cookie": cookie,
+        "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
+                   "image/avif,image/webp,*/*;q=0.8"),
+        "Accept-Language": "en-US,en;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
     }
     proxies = {"http": PROXY_LOCAL, "https": PROXY_LOCAL} if use_proxy else None
     s = requests.Session()
+
+    def _get(url):
+        cur = url
+        for _ in range(6):
+            resp = s.get(cur, headers=headers, proxies=proxies, timeout=25,
+                         allow_redirects=False)
+            loc = (getattr(resp, "headers", None) or {}).get("Location", "")
+            sc = [c.split("=", 1)[0].strip() for c in
+                  (getattr(resp, "headers", None) or {}).get("Set-Cookie", "").split(",")
+                  if "=" in c]
+            print(f"  ↪ {resp.status_code} {cur.split('?')[0]}"
+                  + (f" → {loc.split('?')[0]}" if loc else "")
+                  + (f" [Set-Cookie: {', '.join(sc)}]" if sc else ""))
+            if resp.status_code in (301, 302, 303, 307, 308) and loc:
+                cur = loc if loc.startswith("http") else "https://betadash.lunes.host" + loc
+                continue
+            resp.url = cur
+            return resp
+        resp.url = cur
+        return resp
+
     try:
-        r = s.get("https://betadash.lunes.host/", headers=headers,
-                  proxies=proxies, timeout=25)
+        r = _get("https://betadash.lunes.host/")
     except Exception as e:
         return "error", {"error": f"Cookie 请求异常: {e}"}
     if "/login" in (r.url or ""):
-        return "expired", {"error": "Cookie 已过期（被重定向到登录页）"}
+        return "expired", {"error": "服务端不认该 Cookie（被重定向到登录页）：多半是 session 绑定签发 IP/UA，或复制格式不对，不是真过期"}
     if r.status_code != 200:
         return "error", {"error": f"首页 HTTP {r.status_code}（可能被 Cloudflare 拦）"}
     m = re.search(r'href="((?:https://betadash\.lunes\.host)?/servers/(\d+))"', r.text or "")
@@ -608,7 +642,7 @@ def cookie_renew(cookie: str, use_proxy: bool, ua: str = ""):
     if server_path.startswith("/"):
         server_path = "https://betadash.lunes.host" + server_path
     try:
-        r2 = s.get(server_path, headers=headers, proxies=proxies, timeout=25)
+        r2 = _get(server_path)
     except Exception as e:
         return "error", {"error": f"服务器页请求异常: {e}", "server_id": server_id}
     if "/login" in (r2.url or ""):

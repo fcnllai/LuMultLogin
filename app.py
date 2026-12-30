@@ -21,12 +21,18 @@ TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""    # bot token,可选
 EMAIL1       = os.environ.get("LUNES_EMAIL1") or ""    # 登录邮箱（账号2）
 PASSWORD1    = os.environ.get("LUNES_PASSWORD1") or "" # 登录密码（账号2）
 
-# 账号列表——只收集「邮箱+密码都齐全」的账号，main 里依次执行
+# 🆕 Cookie 直通（优先于账号密码登录）：cf_clearance=xxx; session=yyy
+COOKIE       = os.environ.get("LUNES_COOKIE") or ""    # 账号1 的 cookie
+COOKIE1      = os.environ.get("LUNES_COOKIE1") or ""   # 账号2 的 cookie
+# cookie 对应的浏览器 UA（可选；cf_clearance 有时绑定 UA，取 cookie 那个浏览器的 UA 填进来更稳）
+COOKIE_UA    = os.environ.get("LUNES_COOKIE_UA") or ""
+
+# 账号列表——收集「邮箱+密码齐全」或「cookie 存在」的账号，main 里依次执行
 ACCOUNTS = []
-if EMAIL and PASSWORD:
-    ACCOUNTS.append({"name": "账号1", "email": EMAIL,  "password": PASSWORD,  "shot": "acc1", "flag": "🇺🇸"})
-if EMAIL1 and PASSWORD1:
-    ACCOUNTS.append({"name": "账号2", "email": EMAIL1, "password": PASSWORD1, "shot": "acc2", "flag": "🇩🇪"})
+if (EMAIL and PASSWORD) or COOKIE:
+    ACCOUNTS.append({"name": "账号1", "email": EMAIL,  "password": PASSWORD,  "shot": "acc1", "flag": "🇺🇸", "cookie": COOKIE})
+if (EMAIL1 and PASSWORD1) or COOKIE1:
+    ACCOUNTS.append({"name": "账号2", "email": EMAIL1, "password": PASSWORD1, "shot": "acc2", "flag": "🇩🇪", "cookie": COOKIE1})
 
 LOGIN_URL = "https://betadash.lunes.host/login?next=/"
 
@@ -901,6 +907,163 @@ def visit_server(sb) -> (bool, dict):
 
 # 🆕 修改：单账号流程新增 node_link / proxy_label 入参——
 #           启动浏览器前先用本账号分到的节点重启 sing-box，结束后再杀掉
+def _export_cookie_string(sb) -> str:
+    """从浏览器导出 betadash.lunes.host 的 cookie 串（cf_clearance=...; session=...）。"""
+    cookies = []
+    try:
+        if hasattr(sb, "get_cookies"):
+            cookies = sb.get_cookies() or []
+        if not cookies:
+            cookies = sb.driver.get_cookies() or []
+    except Exception:
+        try:
+            cookies = sb.driver.get_cookies() or []
+        except Exception:
+            cookies = []
+    want = {"cf_clearance", "session"}
+    parts = []
+    for c in cookies or []:
+        n = c.get("name", "")
+        if n in want and c.get("value"):
+            parts.append(f"{n}={c['value']}")
+    # 如果浏览器里有别的名字的会话 cookie（比如 session 换名），也一并带上，方便排查
+    if not parts:
+        parts = [f"{c.get('name')}={c.get('value')}" for c in (cookies or []) if c.get("name")]
+    return "; ".join(parts)
+
+def browser_cookie_login(sb, cookie_str: str) -> bool:
+    """浏览器里注入 cookie 后访问账号页：cookie 有效时不需要过 Turnstile。
+    返回 True 表示已进入登录态（后续直接 visit_server 即可）。"""
+    cookies = _parse_cookie_header(cookie_str)
+    if not cookies:
+        return False
+    try:
+        sb.uc_open_with_reconnect("https://betadash.lunes.host/", reconnect_time=5)
+        time.sleep(2)
+    except Exception as e:
+        print(f"⚠️ browser_cookie_login 打开首页失败: {e}")
+        return False
+
+    try:
+        for k, v in cookies.items():
+            try:
+                sb.add_cookie({"name": k, "value": v, "domain": "betadash.lunes.host", "path": "/"})
+            except Exception:
+                sb.driver.add_cookie({"name": k, "value": v, "domain": "betadash.lunes.host", "path": "/"})
+    except Exception as e:
+        print(f"⚠️ 注入 cookie 失败: {e}")
+        return False
+
+    try:
+        sb.uc_open_with_reconnect("https://betadash.lunes.host/", reconnect_time=5)
+        time.sleep(3)
+    except Exception as e:
+        print(f"⚠️ 注入 cookie 后打开账号页失败: {e}")
+        return False
+
+    cur = ""
+    try:
+        cur = (sb.get_current_url() or "")
+    except Exception:
+        pass
+    if "/login" in cur:
+        print(f"ℹ️ 注入 cookie 后仍被踢到登录页（{cur[:80]}），cookie 无效")
+        return False
+
+    # 看页面里有没有 server-card
+    try:
+        if sb.is_element_present("a.server-card"):
+            print("✅ 注入 cookie 有效，已进入账号页")
+            return True
+    except Exception:
+        pass
+    try:
+        title = sb.get_title() or ""
+        if "account" in title.lower():
+            print(f"✅ 注入 cookie 有效（title={title[:40]}）")
+            return True
+    except Exception:
+        pass
+    print(f"ℹ️ 注入 cookie 后页面不像已登录（url={cur[:80]}）")
+    return False
+
+# ============ 🆕 Cookie 直通（不走浏览器/Turnstile） ============
+BASE_URL = "https://betadash.lunes.host"
+DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+def _parse_cookie_header(cookie_str: str) -> dict:
+    """把 "cf_clearance=xxx; session=yyy" 解析成 dict。"""
+    out = {}
+    for part in (cookie_str or "").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+def cookie_renew(cookie_str: str, proxy_url: str = None) -> (str, str):
+    """用 cookie 访问账号页 + 服务器页完成续期。
+    返回 (status, detail)，status ∈ {"ok", "invalid", "cf_blocked", "error"}。"""
+    cookies = _parse_cookie_header(cookie_str)
+    if not cookies:
+        return "invalid", "cookie 为空或格式不对（应为 cf_clearance=..; session=..）"
+
+    s = requests.Session()
+    s.headers.update({
+        "User-Agent": COOKIE_UA or DEFAULT_UA,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    })
+    for k, v in cookies.items():
+        s.cookies.set(k, v, domain="betadash.lunes.host", path="/")
+
+    proxies = None
+    if proxy_url:
+        proxies = {"http": proxy_url, "https": proxy_url}
+
+    try:
+        r = s.get(BASE_URL + "/", proxies=proxies, timeout=25, allow_redirects=True)
+    except Exception as e:
+        return "error", f"请求账号页失败: {e}"
+
+    text = r.text or ""
+    low = text.lower()
+    # 先在「是否被踢回登录页」上判定：正常登录页也带 CF 的 jsd 脚本（challenge-platform），不能误判成被拦
+    if "/login" in (r.url or "") or "name=\"password\"" in low:
+        return "invalid", f"被重定向到登录页（HTTP {r.status_code}），cookie 已失效"
+    # 真正的 CF 拦截页特征（Turnstile/Managed Challenge）
+    if r.status_code == 403 or "just a moment" in low or "cf-challenge" in low or "performing security verification" in low or "verify you are human" in low or "attention required" in low:
+        return "cf_blocked", f"HTTP {r.status_code}，被 Cloudflare 拦了（cookie 的 IP/UA 与当前出口不一致？）"
+    if r.status_code != 200:
+        return "error", f"账号页返回 HTTP {r.status_code}"
+
+    # 登录态判断：有服务器卡片 或 页面出现账户特征
+    m = re.search(r'/servers/(\d+)', text)
+    if not m:
+        if any(k in low for k in ("log out", "logout", "sign out", "account")):
+            return "ok", "已登录（未找到服务器卡片，可能无服务器）"
+        return "invalid", "页面内容不像已登录的账户页"
+
+    server_id = m.group(1)
+    try:
+        r2 = s.get(f"{BASE_URL}/servers/{server_id}", proxies=proxies, timeout=25, allow_redirects=True)
+    except Exception as e:
+        return "error", f"访问服务器页失败: {e}"
+    if r2.status_code == 403:
+        return "cf_blocked", f"服务器页 HTTP 403（Cloudflare 拦截）"
+    if "/login" in (r2.url or ""):
+        return "invalid", "访问服务器页时被踢回登录页，cookie 失效"
+    if r2.status_code != 200:
+        return "error", f"服务器页返回 HTTP {r2.status_code}"
+
+    title_m = re.search(r"<title>(.*?)</title>", r2.text or "", re.S | re.I)
+    title = (title_m.group(1).strip() if title_m else "")
+    return "ok", f"已访问服务器 {server_id}（title={title[:40]}）"
+
+# ============ Cookie 直通 END ============
+
 def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
     name = acc["name"]
     print("\n" + "#" * 25)
@@ -910,15 +1073,42 @@ def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
     sb_kwargs = dict(base_kwargs)   # 🆕 复制一份，避免代理配置串到其他账号
 
     # 🆕 新增：按节点启动本账号专属代理；启动失败则降级直连
+    programmatic_proxy = None
     if node_link:
         print(f"🌐 {name} 分配出口: {proxy_label}")
         if start_singbox(node_link):
             sb_kwargs["proxy"] = PROXY_LOCAL
+            programmatic_proxy = PROXY_LOCAL
         else:
             proxy_label = f"{proxy_label}(启动失败,降级直连)"
             print(f"⚠️ {name} 代理启动失败，本账号走直连")
     else:
         print(f"🌐 {name} 未分配节点，直连访问")
+
+    # ============ 🆕 第一优先：Cookie 直通（不走浏览器，绕开 Turnstile） ============
+    cookie_str = acc.get("cookie") or ""
+    if cookie_str:
+        print(f"🍪 {name} 有 cookie，先尝试 cookie 直通...")
+        st, detail = cookie_renew(cookie_str, programmatic_proxy)
+        print(f"   cookie 结果: [{st}] {detail}")
+        if st != "ok" and programmatic_proxy:
+            # cookie 可能是按直连 IP/其它出口取到的：代理走不通再试直连
+            print("   cookie 走代理未通过，再试直连...")
+            st2, detail2 = cookie_renew(cookie_str, None)
+            print(f"   cookie(直连) 结果: [{st2}] {detail2}")
+            if st2 == "ok":
+                st, detail = st2, detail2
+        if st == "ok":
+            extra = (f"方式: Cookie 直通（免 Turnstile）\n"
+                     f"🌐 出口: {proxy_label}\n"
+                     f"详情: {detail}")
+            send_tg_message("✅", "续期成功", extra, email=acc.get("email",""), name=name, flag=acc["flag"])
+            if node_link:
+                stop_singbox()
+            return True
+        print(f"⚠️ {name} cookie 不通（{st}），回退到账号密码登录...")
+    else:
+        print(f"ℹ️ {name} 未配置 cookie，走账号密码登录")
 
     try:
         with SB(**sb_kwargs) as sb:
@@ -929,12 +1119,33 @@ def run_account(base_kwargs, acc, node_link, proxy_label) -> bool:
             except Exception:
                 pass
 
-            if login(sb, acc["email"], acc["password"], acc["shot"]):
+            # 🆕 cookie 存在但 requests 直通没成功（如被 CF 拦）→ 先在浏览器里注入 cookie 试，不行再走账密登录
+            logged_in = False
+            if cookie_str:
+                print(f"🧪 {name} 浏览器注入 cookie 尝试登录态...")
+                if browser_cookie_login(sb, cookie_str):
+                    logged_in = True
+                else:
+                    print(f"⚠️ {name} 浏览器注入 cookie 也不行，回退账号密码登录...")
+
+            if not logged_in and not (acc.get("email") and acc.get("password")):
+                print(f"❌ {name} 既没有有效 cookie 也没有邮箱密码可用于登录")
+                send_tg_message("❌", "登录失败", f"cookie 无效且缺少邮箱密码\n🌐 出口: {proxy_label}",
+                                email=acc.get("email",""), name=name, flag=acc["flag"])
+                return False
+
+            if logged_in or login(sb, acc.get("email",""), acc.get("password",""), acc["shot"]):
+                # 🆕 登录成功后把有效 cookie 导出，方便下次直接 Cookie 直通（不用再面对 Turnstile）
+                new_cookie = _export_cookie_string(sb)
+                if new_cookie:
+                    print(f"🍪 已获取新 cookie（请更新 secret）：{new_cookie}")
                 success, info = visit_server(sb)
                 if success:
                     extra = (f"服务器: {info['server_name']}\n"
                              f"ID: {info['server_id']}\n"
                              f"🌐 出口: {proxy_label}")
+                    if new_cookie:
+                        extra += f"\n\n🍪 新cookie（请更新 secret）:\n{new_cookie}"
                     send_tg_message("✅", "续期成功", extra, email=acc["email"], name=name, flag=acc["flag"])
                     return True
                 else:
@@ -978,7 +1189,7 @@ def main():
             print("🌐 未配置 NODE_LINK 代理，直连访问")
 
     if not ACCOUNTS:
-        print("❌ 未配置任何账号（LUNES_EMAIL/LUNES_PASSWORD 均为空），退出。")
+        print("❌ 未配置任何账号（LUNES_EMAIL/LUNES_PASSWORD 与 LUNES_COOKIE 均为空），退出。")
         return
 
     print(f"📋 共配置 {len(ACCOUNTS)} 个账号，依次执行。")

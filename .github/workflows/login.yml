@@ -50,11 +50,6 @@ jobs:
           NODE_LINK: ${{ secrets.NODE_LINK }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          # 🆕 Cookie 直通（优先于账号密码登录，绕过 Turnstile）：cf_clearance=xxx; session=yyy
-          LUNES_COOKIE: ${{ secrets.LUNES_COOKIE }}
-          LUNES_COOKIE1: ${{ secrets.LUNES_COOKIE1 }}
-          # cookie 对应浏览器的 UA（可选；取 cookie 那个浏览器的 UA，同一出口下更稳）
-          LUNES_COOKIE_UA: ${{ secrets.LUNES_COOKIE_UA }}
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
           python3 app.py
@@ -63,6 +58,16 @@ jobs:
       - name: 🧹 清理 sing-box 进程
         if: always()
         run: pkill -f sing-box || true
+
+      # 失败截图上传为 artifact（方便排查 Turnstile 界面）
+      - name: 📤 上传调试截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lunes-debug-screenshots
+          path: |
+            login_*.png
+          if-no-files-found: ignore
 
       # 更新时间到 time.txt，避免仓库长期无活动导致 schedule 被自动停用
       # （60 天无活动自动禁用只针对 public 仓库；private 仓库无此限制）
